@@ -141,6 +141,41 @@ def test_cli_vda_stream(cli_setup: CliSetup) -> None:
     )
 
 
+def test_cli_depth_pro2(cli_setup: CliSetup) -> None:
+    run(
+        [
+            *cli_setup.cli,
+            "-i",
+            cli_setup.video,
+            "--depth-model",
+            "DepthPro2_S",
+            "--metadata",
+            "--ema-normalize",
+            "--ema-buffer",
+            "10",
+            "--scene-detect",
+            "--disable-scene-cache",
+        ]
+    )
+
+
+def test_cli_depth_pro2_stream(cli_setup: CliSetup) -> None:
+    run(
+        [
+            *cli_setup.cli,
+            "-i",
+            cli_setup.video,
+            "--depth-model",
+            "DepthPro2_Stream_S",
+            "--metadata",
+            "--ema-normalize",
+            "--ema-buffer",
+            "10",
+            "--scene-detect",
+        ]
+    )
+
+
 def test_cli_hdr(cli_setup: CliSetup) -> None:
     run(
         [
