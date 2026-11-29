@@ -22,7 +22,7 @@ MIN_INVERSE_DEPTH = 1e-6
 class StereoSettings:
     ipd: float = 0.063
     # Apparent distance of the nearest content is kept at or beyond this (meters)
-    min_distance: float = 1.0
+    min_distance: float = 0.3
     # Hard per-pixel limit, as a fraction of min_distance, for content the shot statistics missed
     hard_limit_ratio: float = 0.8
     # Multiplier on the stereo baseline (1 = orthostereo after magnification)
