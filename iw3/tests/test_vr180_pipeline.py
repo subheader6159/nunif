@@ -1,0 +1,169 @@
+import math
+import os
+from collections.abc import Callable
+from typing import NamedTuple
+
+import av
+import pytest
+import torch
+import torch.nn.functional as F
+from PIL import Image
+
+from iw3.vr180.render import (
+    HoleSettings,
+    MLBWWarper,
+    RenderGeometry,
+    compose_sbs,
+    hole_mask,
+    mlbw_divergence,
+    render_eye,
+    shift_fields,
+)
+from iw3.vr180.stereo import ShotMapping, StereoSettings, disparity_pixels, make_shot_mapping
+from tests.helpers.runner import run
+from tests.helpers.smoke_data import ensure_smoke_data
+
+EYE_SIZE = 512
+
+
+class VR180PipelineSetup(NamedTuple):
+    image: str
+    video: str
+    output_dir: str
+    cli: list[str]
+
+
+@pytest.fixture(scope="module")
+def vr180_pipeline_setup(tmp_path_factory: pytest.TempPathFactory) -> VR180PipelineSetup:
+    tmp_dir = tmp_path_factory.mktemp("vr180_pipeline")
+    smoke_dir = str(tmp_dir / "smoke")
+    output_dir = str(tmp_dir / "output")
+    ensure_smoke_data(smoke_dir)
+    return VR180PipelineSetup(
+        image=os.path.join(smoke_dir, "sd.png"),
+        video=os.path.join(smoke_dir, "sd.mkv"),
+        output_dir=output_dir,
+        cli=[
+            "python",
+            "-m",
+            "iw3.vr180.cli",
+            "-y",
+            "-o",
+            output_dir,
+            "--depth-model",
+            "DepthPro2_S",
+            "--eye-size",
+            str(EYE_SIZE),
+        ],
+    )
+
+
+def test_vr180_pipeline_image(vr180_pipeline_setup: VR180PipelineSetup) -> None:
+    run([*vr180_pipeline_setup.cli, "-i", vr180_pipeline_setup.image])
+    output = os.path.join(vr180_pipeline_setup.output_dir, "sd_180_LR.png")
+    with Image.open(output) as im:
+        assert im.size == (EYE_SIZE * 2, EYE_SIZE)
+
+
+def test_vr180_pipeline_video(vr180_pipeline_setup: VR180PipelineSetup) -> None:
+    run([*vr180_pipeline_setup.cli, "-i", vr180_pipeline_setup.video, "--end-time", "1"])
+    output = os.path.join(vr180_pipeline_setup.output_dir, "sd_180_LR.mp4")
+    with av.open(output) as container:
+        stream = container.streams.video[0]
+        assert stream.codec_context.name == "hevc"
+        assert stream.codec_context.pix_fmt == "yuv420p10le"
+        assert (stream.codec_context.width, stream.codec_context.height) == (EYE_SIZE * 2, EYE_SIZE)
+        frame = next(container.decode(video=0))
+        rgb = frame.to_ndarray(format="rgb24")
+        # Outside the window is black
+        assert rgb[: EYE_SIZE // 8].max() <= 2
+
+
+def measure_disparity(
+    color: torch.Tensor, make_fields: Callable[[torch.Tensor, float], torch.Tensor], fov: float, distance: float
+) -> tuple[float, float]:
+    """Render a textured fronto-parallel plane and return (measured, expected) disparity in output pixels."""
+    E = 1024
+    ipd = 0.063
+    H, W = color.shape[-2:]
+    geom = RenderGeometry(src_h=H, src_w=W, fov_deg=fov, eye_size=E, supersample=2, edge_feather=0.0)
+    q = torch.full((H, W), 1.0 / distance, device=color.device)
+    delta = disparity_pixels(q, geom.focal, ipd)
+    left, sg = render_eye(color, make_fields(delta, -1.0), geom)
+    right, _ = render_eye(color, make_fields(delta, 1.0), geom)
+    sbs = compose_sbs(left, right, sg, E)
+    L, R = sbs[:, :, :E], sbs[:, :, E:]
+
+    expected = 2 * math.atan(ipd * 0.5 / distance) * E / math.pi
+    row, col = E // 2, E // 2 + round(expected / 2)
+    half = 12
+    patch = L[:, row - half : row + half, col - half : col + half]
+    costs = []
+    for s in range(0, 2 * math.ceil(expected) + 1):
+        candidate = R[:, row - half : row + half, col - s - half : col - s + half]
+        costs.append(float(((patch - candidate) ** 2).mean()))
+    measured = min(range(len(costs)), key=lambda i: costs[i])
+    return float(measured), expected
+
+
+def make_plane_texture(H: int, W: int, device: torch.device | str = "cpu") -> torch.Tensor:
+    g = torch.Generator().manual_seed(0)
+    color = F.interpolate(torch.rand((1, 3, H // 4, W // 4), generator=g), size=(H, W), mode="bicubic")[0]
+    return color.clamp(0, 1).to(device)
+
+
+def test_vr180_render_disparity() -> None:
+    # A plane at 2 m must have the angular disparity of a real plane at 2 m.
+    color = make_plane_texture(180, 320)
+    W = color.shape[-1]
+    measured, expected = measure_disparity(color, lambda d, sign: shift_fields(d, sign, W), 60.0, 2.0)
+    assert abs(measured - expected) <= 1.0
+
+
+def test_vr180_mlbw_disparity() -> None:
+    # Same as above, through the MLBW stereo model with the pipeline's input scaling
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    color = make_plane_texture(360, 640, device)
+    H, W = color.shape[-2:]
+    warper = MLBWWarper("mlbw_l2", device)
+    focal = (W / 2) / math.tan(math.radians(60.0) / 2)
+    max_shift = disparity_pixels(torch.tensor(1.25), focal, 0.063).item()
+    divergence = mlbw_divergence(max_shift, H, W)
+
+    def make_fields(delta: torch.Tensor, sign: float) -> torch.Tensor:
+        return warper.fields((delta / max_shift).clamp(0, 1), divergence, sign)
+
+    measured, expected = measure_disparity(color, make_fields, 60.0, 2.0)
+    assert abs(measured - expected) <= 1.5
+
+
+def test_vr180_stereo_mapping() -> None:
+    settings = StereoSettings()
+    # Nearest content at 0.5 m is pushed back to the minimum distance
+    mapping = make_shot_mapping(subject=1 / 2.0, nearest=1 / 0.5, magnification=1.0, settings=settings)
+    p = torch.tensor([0.0, 1e-3, 1 / 10.0, 1 / 2.0, 1 / 0.5])
+    q = mapping(p)
+    assert float(q[0]) == 0.0
+    assert bool((q >= 0).all())
+    assert bool((q[1:] > q[:-1]).all())
+    assert float(q[-1]) <= 1 / settings.min_distance + 1e-6
+    # Orthostereo when the content is within the comfort range
+    mapping = make_shot_mapping(subject=1 / 3.0, nearest=1 / 2.0, magnification=1.0, settings=settings)
+    assert abs(float(mapping(torch.tensor([1 / 3.0]))[0]) - 1 / 3.0) < 1e-6
+    assert isinstance(mapping, ShotMapping)
+
+
+def test_vr180_hole_mask() -> None:
+    # A foreground block shifted by 10 px leaves a 10 px hole on its right side in the right eye
+    # and on its left side in the left eye. A 1 px strand is ignored.
+    delta = torch.zeros((4, 100))
+    delta[:, 40:60] = 10.0
+    delta[:, 80] = 10.0
+    right = hole_mask(delta, 1.0, HoleSettings())[0]
+    left = hole_mask(delta, -1.0, HoleSettings())[0]
+    expected_right = torch.zeros(100)
+    expected_right[50:60] = 1
+    expected_left = torch.zeros(100)
+    expected_left[40:50] = 1
+    assert torch.equal(right, expected_right)
+    assert torch.equal(left, expected_left)

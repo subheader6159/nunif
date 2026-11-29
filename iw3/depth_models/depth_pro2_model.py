@@ -13,7 +13,7 @@ from PIL import Image
 from torchvision.transforms import functional as TF
 
 from nunif.device import device_is_mps, device_is_xpu
-from nunif.utils.downloader import ArchiveDownloader
+from nunif.utils.downloader import ArchiveDownloader, CheckpointDownloader
 
 from ..base_depth_model import HUB_MODEL_DIR, BaseDepthModel
 from ..dilation import dilate_edge, edge_dilation_is_enabled
@@ -31,6 +31,7 @@ CHECKPOINT_FILES = {
     "depthpro2-l": "depthpro2-l-tegstu7fim.pt",
     "depthpro2-h": "depthpro2-h-eivtm5w7m5.pt",
 }
+FOV_CHECKPOINT_FILE = "depthpro2-fov-ew55zg4kq7.pt"
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -81,6 +82,37 @@ def import_depth_pro_2() -> ModuleType:
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
     return importlib.import_module("depth_pro_2")
+
+
+def get_fov_checkpoint_path() -> str:
+    return path.join(HUB_MODEL_DIR, "checkpoints", FOV_CHECKPOINT_FILE)
+
+
+def download_fov_checkpoint(stop_event: threading.Event | None = None, tqdm_fn: Any = None) -> bool:
+    if not download_code(stop_event=stop_event, tqdm_fn=tqdm_fn):
+        return False
+    if path.exists(get_fov_checkpoint_path()):
+        return True
+    downloader = CheckpointDownloader(
+        url=f"{CHECKPOINT_URL_ROOT}/{FOV_CHECKPOINT_FILE}",
+        dst_path=get_fov_checkpoint_path(),
+        name="Downloading DepthPro2 FOV estimator",
+    )
+    return downloader.run(stop_event=stop_event, tqdm_fn=tqdm_fn)
+
+
+def load_fov_estimator(device: torch.device) -> torch.nn.Module:
+    """Load the FOV estimator, which takes ImageNet-normalized frames from `batch_preprocess`
+    and returns (T, 2) horizontal and vertical FOV in degrees."""
+    if not download_fov_checkpoint():
+        raise RuntimeError("Failed to download the DepthPro2 FOV estimator")
+    depth_pro_2 = import_depth_pro_2()
+    fov_module = importlib.import_module(depth_pro_2.__name__ + ".network.fov")
+    with torch.device(device):
+        model = fov_module.FOVEstimator(precision=get_amp_dtype(device))
+    state_dict = torch.load(get_fov_checkpoint_path(), map_location="cpu", weights_only=True)
+    model.load_state_dict(state_dict, strict=True)
+    return model.to(device).eval()
 
 
 def get_amp_dtype(device: torch.device) -> torch.dtype:

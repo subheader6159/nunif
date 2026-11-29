@@ -1,0 +1,585 @@
+import bisect
+import math
+import os
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from os import path
+from typing import Any
+
+import torch
+from PIL import Image
+from torchvision.transforms import functional as TF
+
+from nunif.utils import shot_boundary_detection as SBD
+from nunif.utils import video as VU
+from nunif.utils.autocrop import AutoCrop
+from nunif.utils.ui import TorchHubDir
+
+from .. import scene_boundary_cache as SceneBoundaryCache
+from ..dilation import dilate_edge, edge_dilation_is_enabled
+from ..hub_dir import HUB_MODEL_DIR
+from .depth import DepthEstimator, FrameStats, hfov_from_focal
+from .inpaint import EyeInpainter
+from .render import (
+    EyePair,
+    HoleSettings,
+    MLBWWarper,
+    RenderGeometry,
+    compose_sbs,
+    hole_mask,
+    mlbw_divergence,
+    render_eye,
+    render_mask,
+)
+from .stereo import ShotMapping, StereoSettings, disparity_pixels, make_shot_mapping
+
+OUTPUT_SUFFIX = "_180_LR"
+
+
+@dataclass
+class RenderOptions:
+    settings: StereoSettings
+    eye_size: int | None = None
+    # Automatic eye size. Quest 2 decoder limits for HEVC: 8K at 30 fps, 5.7K at 60 fps
+    eye_size_low_fps: int = 3840
+    eye_size_high_fps: int = 2880
+    high_fps_threshold: float = 30.5
+    supersample: int = 2
+    edge_feather: float = 0.015
+    fov: float | None = None
+    fov_min: float = 60.0
+    fov_max: float = 90.0
+    stereo_model: str = "mlbw_l2"
+    inpaint: bool = True
+    holes: HoleSettings = field(default_factory=HoleSettings)
+    inpaint_overlap_frames: int = 3
+    inpaint_blend_size: int = 7
+    # iw3's depth edge dilation (<x> <y> loop count); moves fine structures at object boundaries with the object
+    edge_dilation: list[int] = field(default_factory=lambda: [2, 1])
+    # GPU memory savings, needed for large output on small GPUs
+    no_bframes: bool = False
+    nvenc_zero_delay: bool = False
+    inpaint_offload: bool = False
+    inpaint_max_pixels: int | None = None
+    autocrop: bool = True
+    scene_detect: bool = True
+    # Reuse/save scene boundaries in iw3's scene boundary cache
+    scene_cache: bool = True
+    analysis_fps: float = 2.0
+    smooth_sec: float = 1.0
+    max_fps: float = 60.0
+    video_codec: str | None = None
+    crf: int = 20
+    preset: str | None = None
+    nvenc_tune: str = "hq"
+    pix_fmt: str = "yuv420p10le"
+    start_time: str | None = None
+    end_time: str | None = None
+
+
+def display_focal(fov_deg: float) -> float:
+    """Normalized display focal length (f / width)."""
+    return 0.5 / math.tan(math.radians(fov_deg) / 2)
+
+
+def clamp_fov(fov: float, options: RenderOptions) -> float:
+    if options.fov is not None:
+        return options.fov
+    return min(max(fov, options.fov_min), options.fov_max)
+
+
+class FrameRenderer:
+    def __init__(self, options: RenderOptions, device: torch.device):
+        self.options = options
+        self.device = device
+        self.warper = MLBWWarper(options.stereo_model, device)
+
+    @torch.inference_mode()
+    def render(
+        self,
+        color: torch.Tensor,
+        invd: torch.Tensor,
+        mapping: ShotMapping,
+        src_focal: float,
+        fov: float,
+        eye_size: int,
+    ) -> EyePair:
+        """color: (3, H, W), invd: (h, w) focal-normalized inverse depth."""
+        color = color.float()
+        H, W = color.shape[-2:]
+        geom = RenderGeometry(
+            src_h=H,
+            src_w=W,
+            fov_deg=fov,
+            eye_size=eye_size,
+            supersample=self.options.supersample,
+            edge_feather=self.options.edge_feather,
+        )
+        ipd = self.options.settings.ipd
+        p = invd.float() / src_focal
+        delta = disparity_pixels(mapping(p), geom.focal, ipd)
+        # The hard limit of the mapping is constant for a video, so the model and its input scale are too
+        max_shift = disparity_pixels(torch.tensor(mapping.q_limit), geom.focal, ipd).item()
+        divergence = mlbw_divergence(max_shift, H, W)
+        depth = (delta / max_shift).clamp(0, 1)
+        if edge_dilation_is_enabled(self.options.edge_dilation):
+            depth = dilate_edge(depth[None, None], self.options.edge_dilation)[0, 0]
+            delta = depth * max_shift
+
+        left, sg = render_eye(color, self.warper.fields(depth, divergence, -1.0), geom)
+        right, _ = render_eye(color, self.warper.fields(depth, divergence, 1.0), geom)
+        pair = EyePair(left=left, right=right, sg=sg)
+        if self.options.inpaint:
+            delta_depth = delta * (delta.shape[-1] / W)
+            pair.left_hole = render_mask(hole_mask(delta_depth, -1.0, self.options.holes), geom)
+            pair.right_hole = render_mask(hole_mask(delta_depth, 1.0, self.options.holes), geom)
+        return pair
+
+    def create_inpainter(self, video: bool) -> EyeInpainter | None:
+        if not self.options.inpaint:
+            return None
+        with TorchHubDir(HUB_MODEL_DIR):
+            return EyeInpainter(
+                self.device,
+                video=video,
+                holes=self.options.holes,
+                overlap=self.options.inpaint_overlap_frames,
+                max_pixels=self.options.inpaint_max_pixels,
+                blend_size=self.options.inpaint_blend_size,
+                offload=self.options.inpaint_offload,
+            )
+
+
+def make_output_path(input_path: str, output: str, is_video: bool) -> str:
+    ext = ".mp4" if is_video else ".png"
+    base = path.splitext(path.basename(input_path))[0]
+    if path.isdir(output) or output.endswith(os.sep) or not path.splitext(output)[1]:
+        return path.join(output, f"{base}{OUTPUT_SUFFIX}{ext}")
+    root, out_ext = path.splitext(output)
+    if OUTPUT_SUFFIX not in path.basename(root):
+        root += OUTPUT_SUFFIX
+    return root + out_ext
+
+
+def load_image(input_path: str) -> torch.Tensor:
+    with Image.open(input_path) as src:
+        im: Image.Image = src.convert("RGBA") if src.mode in {"RGBA", "LA", "P"} else src.convert("RGB")
+    if im.mode == "RGBA":
+        bg = Image.new("RGBA", im.size, (0, 0, 0, 255))
+        im = Image.alpha_composite(bg, im)
+    return TF.to_tensor(im.convert("RGB"))
+
+
+def process_image(
+    input_path: str,
+    output_path: str,
+    estimator: DepthEstimator,
+    renderer: FrameRenderer,
+    options: RenderOptions,
+) -> dict[str, float]:
+    device = estimator.device
+    x = load_image(input_path).to(device)
+    if options.autocrop:
+        x = AutoCrop.from_image(x, mode="black").crop(x)
+    invd = estimator.infer_image(x)
+    stats = estimator.analyze(x, index=0, shot=0, invd=invd)
+    fov = clamp_fov(hfov_from_focal(stats.focal), options)
+    magnification = stats.focal / display_focal(fov)
+    mapping = make_shot_mapping(
+        subject=stats.subject / stats.focal,
+        nearest=stats.near / stats.focal,
+        magnification=magnification,
+        settings=options.settings,
+    )
+    eye_size = options.eye_size or options.eye_size_low_fps
+    pair = renderer.render(x, invd, mapping, stats.focal, fov, eye_size)
+    inpainter = renderer.create_inpainter(video=False)
+    if inpainter is not None:
+        pair = inpainter.push(pair)[0]
+    out = compose_sbs(pair.left, pair.right, pair.sg, eye_size)
+    os.makedirs(path.dirname(path.abspath(output_path)), exist_ok=True)
+    TF.to_pil_image(out.cpu()).save(output_path)
+    return {
+        "source_hfov": hfov_from_focal(stats.focal),
+        "display_fov": fov,
+        "magnification": magnification,
+        "subject_distance": stats.focal / stats.subject,
+        "nearest_distance": stats.focal / max(stats.near, 1e-6),
+        "baseline_scale": mapping.scale,
+    }
+
+
+@dataclass
+class ShotSamples:
+    focal: float
+    index: list[int]
+    near: list[float]  # dilated over the smoothing window, so smoothing never lowers a sampled peak
+    log_subject: list[float]
+
+
+@dataclass
+class VideoPlan:
+    fps: float
+    display_fov: float
+    shots: dict[int, ShotSamples]
+    smooth_frames: float
+
+    def frame_mapping(self, index: int, shot: int, settings: StereoSettings) -> tuple[ShotMapping, float]:
+        if shot not in self.shots:
+            # Should not happen unless decoding differs between passes
+            shot = min(self.shots.keys(), key=lambda s: abs(s - shot))
+        samples = self.shots[shot]
+        sigma = max(self.smooth_frames, 1.0)
+        lo = bisect.bisect_left(samples.index, index - 2 * sigma)
+        hi = bisect.bisect_right(samples.index, index + 2 * sigma)
+        if lo >= hi:
+            i = min(range(len(samples.index)), key=lambda i: abs(samples.index[i] - index))
+            lo, hi = i, i + 1
+        weights = [math.exp(-((samples.index[i] - index) ** 2) / (2 * sigma**2)) for i in range(lo, hi)]
+        total = max(sum(weights), 1e-12)
+        near = sum(w * samples.near[i] for w, i in zip(weights, range(lo, hi))) / total
+        log_subject = sum(w * samples.log_subject[i] for w, i in zip(weights, range(lo, hi))) / total
+        mapping = make_shot_mapping(
+            subject=math.exp(log_subject) / samples.focal,
+            nearest=near / samples.focal,
+            magnification=samples.focal / display_focal(self.display_fov),
+            settings=settings,
+        )
+        return mapping, samples.focal
+
+
+def weighted_median(values: list[float], weights: list[float]) -> float:
+    pairs = sorted(zip(values, weights))
+    half = sum(weights) / 2
+    acc = 0.0
+    for v, w in pairs:
+        acc += w
+        if acc >= half:
+            return v
+    return pairs[-1][0]
+
+
+def build_plan(stats: list[FrameStats], frame_count: int, fps: float, options: RenderOptions) -> VideoPlan:
+    grouped: dict[int, list[FrameStats]] = {}
+    for st in stats:
+        grouped.setdefault(st.shot, []).append(st)
+    shot_ids = sorted(grouped.keys())
+    radius = 2 * max(options.smooth_sec * fps, 1.0)
+    shots = {}
+    shot_frames = []
+    for i, shot in enumerate(shot_ids):
+        samples = grouped[shot]
+        focals = sorted(st.focal for st in samples)
+        index = [st.index for st in samples]
+        near = []
+        for st in samples:
+            lo = bisect.bisect_left(index, st.index - radius)
+            hi = bisect.bisect_right(index, st.index + radius)
+            near.append(max(samples[j].near for j in range(lo, hi)))
+        shots[shot] = ShotSamples(
+            focal=focals[len(focals) // 2],
+            index=index,
+            near=near,
+            log_subject=[math.log(max(st.subject, 1e-6)) for st in samples],
+        )
+        end = grouped[shot_ids[i + 1]][0].index if i + 1 < len(shot_ids) else frame_count
+        shot_frames.append(float(max(end - samples[0].index, 1)))
+    fov = weighted_median([hfov_from_focal(shots[s].focal) for s in shot_ids], shot_frames)
+    return VideoPlan(
+        fps=fps,
+        display_fov=clamp_fov(fov, options),
+        shots=shots,
+        smooth_frames=options.smooth_sec * fps,
+    )
+
+
+def make_fps_config(max_fps: float) -> Callable[[Any], VU.VideoOutputConfig]:
+    def callback(metadata: Any) -> VU.VideoOutputConfig:
+        fps = metadata.get_fps()
+        if float(fps) > max_fps:
+            fps = max_fps
+        return VU.VideoOutputConfig(fps=fps)
+
+    return callback
+
+
+def get_output_fps(input_path: str, max_fps: float) -> float:
+    fps = VU.VideoMetadata.from_file(input_path).get_fps()
+    if fps is None:
+        raise RuntimeError(f"{input_path}: unable to get the frame rate")
+    return min(float(fps), max_fps)
+
+
+def detect_scenes(
+    input_path: str,
+    options: RenderOptions,
+    device: torch.device,
+    stop_event: threading.Event | None = None,
+    tqdm_fn: Any = None,
+) -> set[int]:
+    if not options.scene_detect:
+        return set()
+    segment_pts = None
+    if options.scene_cache:
+        segment_pts = SceneBoundaryCache.try_load_cache(
+            input_path, max_fps=options.max_fps, start_time=options.start_time, end_time=options.end_time
+        )
+    if segment_pts is None:
+        with TorchHubDir(HUB_MODEL_DIR):
+            segment_pts = SBD.detect_boundary(
+                input_path,
+                max_fps=options.max_fps,
+                device=device,
+                start_time=options.start_time,
+                end_time=options.end_time,
+                stop_event=stop_event,
+                tqdm_fn=tqdm_fn,
+                tqdm_title=f"{path.basename(input_path)}: Scene Detection",
+            )
+        if options.scene_cache:
+            SceneBoundaryCache.save_cache(
+                input_path,
+                segment_pts,
+                max_fps=options.max_fps,
+                start_time=options.start_time,
+                end_time=options.end_time,
+            )
+    return set(segment_pts)
+
+
+def detect_crop_filter(
+    input_path: str,
+    options: RenderOptions,
+    device: torch.device,
+    stop_event: threading.Event | None = None,
+    tqdm_fn: Any = None,
+) -> str:
+    if not options.autocrop:
+        return ""
+    crop = AutoCrop.from_video_file(
+        input_path,
+        mode="black",
+        device=device,
+        stop_event=stop_event,
+        tqdm_fn=tqdm_fn,
+        tqdm_title=f"{path.basename(input_path)}: AutoCrop",
+    ).get_crop()
+    if crop is None:
+        return ""
+    x, y, w, h = crop
+    return f"crop=x={x}:y={y}:w={w}:h={h}"
+
+
+def analyze_video(
+    input_path: str,
+    estimator: DepthEstimator,
+    segment_pts: set[int],
+    vf: str,
+    options: RenderOptions,
+    fps: float,
+    stop_event: threading.Event | None = None,
+    tqdm_fn: Any = None,
+) -> tuple[list[FrameStats], int]:
+    interval = max(int(round(fps / options.analysis_fps)), 1)
+    stats: list[FrameStats] = []
+    index = 0
+    shot = 0
+    shot_start = True
+    last_sample = -interval
+
+    def callback(frame: Any) -> None:
+        nonlocal index, shot, shot_start, last_sample
+        if frame is None:
+            return
+        if shot_start or index - last_sample >= interval:
+            x = VU.to_tensor(frame, device=estimator.device)[:3].float()
+            stats.append(estimator.analyze(x, index=index, shot=shot))
+            last_sample = index
+        shot_start = False
+        if frame.pts in segment_pts:
+            shot += 1
+            shot_start = True
+        index += 1
+
+    VU.hook_frame(
+        input_path,
+        callback,
+        config_callback=make_fps_config(options.max_fps),
+        title=f"{path.basename(input_path)}: Analysis",
+        vf=vf,
+        start_time=options.start_time,
+        end_time=options.end_time,
+        device=estimator.device,
+        stop_event=stop_event,
+        tqdm_fn=tqdm_fn,
+    )
+    return stats, index
+
+
+def make_codec_options(codec: str, options: RenderOptions, device: torch.device) -> dict[str, str]:
+    if codec == "hevc_nvenc":
+        opts = {
+            "preset": options.preset or "p6",
+            "tune": options.nvenc_tune,
+            "rc": "constqp",
+            "qp": str(options.crf),
+            "profile": "main10" if options.pix_fmt == "yuv420p10le" else "main",
+        }
+        if options.no_bframes:
+            opts["bf"] = "0"
+        if options.nvenc_zero_delay:
+            opts["delay"] = "0"
+        if device.type == "cuda":
+            opts["gpu"] = str(device.index or 0)
+        return opts
+    x265_params = "log-level=warning:high-tier=enabled"
+    if options.no_bframes:
+        x265_params += ":bframes=0"
+    return {
+        "preset": options.preset or "medium",
+        "crf": str(options.crf),
+        "x265-params": x265_params,
+    }
+
+
+def select_video_codec(options: RenderOptions) -> str:
+    if options.video_codec:
+        return options.video_codec
+    return "hevc_nvenc" if VU.has_nvenc() else "libx265"
+
+
+class RenderCallback:
+    def __init__(
+        self,
+        estimator: DepthEstimator,
+        renderer: FrameRenderer,
+        plan: VideoPlan,
+        segment_pts: set[int],
+        options: RenderOptions,
+        eye_size: int,
+    ):
+        self.estimator = estimator
+        self.renderer = renderer
+        self.plan = plan
+        self.segment_pts = segment_pts
+        self.options = options
+        self.eye_size = eye_size
+        self.queue: list[tuple[torch.Tensor, int, int]] = []
+        self.index = 0
+        self.shot = 0
+        self.inpainter = renderer.create_inpainter(video=True)
+        self.render_shot = 0
+
+    def _compose(self, pairs: list[EyePair]) -> Iterator[torch.Tensor]:
+        for pair in pairs:
+            yield compose_sbs(pair.left, pair.right, pair.sg, self.eye_size)
+
+    def _render(self, depths: torch.Tensor | None) -> Iterator[torch.Tensor]:
+        if depths is None:
+            return
+        for invd in depths:
+            color, index, shot = self.queue.pop(0)
+            if self.inpainter is not None and shot != self.render_shot:
+                # Do not use frames across a scene cut as inpainting context
+                yield from self._compose(self.inpainter.flush())
+            self.render_shot = shot
+            mapping, focal = self.plan.frame_mapping(index, shot, self.options.settings)
+            pair = self.renderer.render(color, invd, mapping, focal, self.plan.display_fov, self.eye_size)
+            if self.inpainter is None:
+                yield from self._compose([pair])
+            else:
+                yield from self._compose(self.inpainter.push(pair))
+
+    def __call__(self, frame: Any) -> Iterator[torch.Tensor]:
+        # A generator, so that each rendered 8K frame is encoded before the next one is rendered
+        with torch.inference_mode():
+            if frame is None:
+                yield from self._render(self.estimator.flush())
+                if self.inpainter is not None:
+                    yield from self._compose(self.inpainter.flush())
+                return
+            x = VU.to_tensor(frame, device=self.estimator.device)[:3].float()
+            self.queue.append((x.half(), self.index, self.shot))
+            yield from self._render(self.estimator.stream(x))
+            if frame.pts in self.segment_pts:
+                yield from self._render(self.estimator.flush())
+                self.shot += 1
+            self.index += 1
+
+
+def process_video(
+    input_path: str,
+    output_path: str,
+    estimator: DepthEstimator,
+    renderer: FrameRenderer,
+    options: RenderOptions,
+    stop_event: threading.Event | None = None,
+    tqdm_fn: Any = None,
+) -> dict[str, float]:
+    """stop_event and tqdm_fn are passed to the video helpers, for cancellation and progress display."""
+
+    def stopped() -> bool:
+        return stop_event is not None and stop_event.is_set()
+
+    device = estimator.device
+    fps = get_output_fps(input_path, options.max_fps)
+    if options.eye_size:
+        eye_size = options.eye_size
+    elif fps <= options.high_fps_threshold:
+        eye_size = options.eye_size_low_fps
+    else:
+        eye_size = options.eye_size_high_fps
+    segment_pts = detect_scenes(input_path, options, device, stop_event, tqdm_fn)
+    if stopped():
+        return {}
+    vf = detect_crop_filter(input_path, options, device, stop_event, tqdm_fn)
+    if stopped():
+        return {}
+    stats, frame_count = analyze_video(input_path, estimator, segment_pts, vf, options, fps, stop_event, tqdm_fn)
+    if stopped():
+        return {}
+    if not stats:
+        raise RuntimeError(f"{input_path}: no frames decoded")
+    plan = build_plan(stats, frame_count, fps, options)
+    codec = select_video_codec(options)
+    estimator.model.reset()
+
+    def config_callback(metadata: Any) -> VU.VideoOutputConfig:
+        out_fps = metadata.get_fps()
+        if float(out_fps) > options.max_fps:
+            out_fps = options.max_fps
+        return VU.VideoOutputConfig(
+            fps=out_fps,
+            container_format="mp4",
+            video_codec=codec,
+            pix_fmt=options.pix_fmt,
+            options=make_codec_options(codec, options, device),
+            container_options={"movflags": "+faststart"},
+        )
+
+    os.makedirs(path.dirname(path.abspath(output_path)), exist_ok=True)
+    callback = RenderCallback(estimator, renderer, plan, segment_pts, options, eye_size)
+    VU.process_video(
+        input_path,
+        output_path,
+        frame_callback=callback,
+        config_callback=config_callback,
+        title=path.basename(input_path),
+        vf=vf,
+        start_time=options.start_time,
+        end_time=options.end_time,
+        device=device,
+        stop_event=stop_event,
+        tqdm_fn=tqdm_fn,
+    )
+    if stopped():
+        return {}
+    if callback.queue:
+        print(f"{input_path}: {len(callback.queue)} frames were not rendered", file=sys.stderr)
+    return {
+        "display_fov": plan.display_fov,
+        "shots": float(len(plan.shots)),
+        "eye_size": float(eye_size),
+    }

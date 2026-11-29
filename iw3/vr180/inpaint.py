@@ -1,0 +1,141 @@
+import math
+
+import torch
+import torch.nn.functional as F
+
+from nunif.device import autocast
+
+from ..inpaint_utils import load_image_inpaint_model, load_video_inpaint_model
+from .render import EyePair, HoleSettings
+
+# Sequence length of the video inpainting model
+VIDEO_SEQ = 12
+
+
+def prepare_mask(hole: torch.Tensor, settings: HoleSettings) -> torch.Tensor:
+    """hole: (N, 1, h, w) in right-eye orientation, where the background side of a hole is on the right."""
+    mask = (hole > settings.threshold).float()
+    r = max(settings.background_dilation, 0)
+    mask = F.max_pool2d(F.pad(mask, (r, 0, 0, 0)), (1, r + 1), stride=1)
+    d = max(settings.dilation, 0)
+    return F.max_pool2d(mask, d * 2 + 1, stride=1, padding=d)
+
+
+class EyeInpainter:
+    """Fills the disoccluded regions of rendered eye crops with iw3's inpainting models.
+
+    In video mode, frames are inpainted in sequences of VIDEO_SEQ frames that overlap by `overlap` frames
+    on both sides, so output is delayed. Call flush() at scene cuts and at the end.
+
+    max_pixels: eye crops with more pixels are inpainted at reduced resolution, to limit GPU memory
+    blend_size: blend width (output pixels) when compositing a reduced resolution result. odd number
+    offload: keep queued frames in CPU memory instead of GPU memory
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        video: bool,
+        holes: HoleSettings,
+        overlap: int = 3,
+        max_pixels: int | None = None,
+        blend_size: int = 7,
+        offload: bool = False,
+    ):
+        if not 0 <= overlap < VIDEO_SEQ // 2:
+            raise ValueError(f"overlap must be in [0, {VIDEO_SEQ // 2 - 1}]")
+        if blend_size < 1 or blend_size % 2 == 0:
+            raise ValueError("blend_size must be a positive odd number")
+        device_id = (device.index or 0) if device.type == "cuda" else -1
+        if video:
+            self.model = load_video_inpaint_model(None, device_id=device_id)
+            self.seq, self.context = VIDEO_SEQ, overlap
+        else:
+            self.model = load_image_inpaint_model(None, device_id=device_id)
+            self.seq, self.context = 1, 0
+        self.device = device
+        self.holes = holes
+        self.max_pixels = max_pixels
+        self.blend_size = blend_size
+        self.offload = offload
+        self.queue: list[EyePair] = []
+        # Leading frames of the queue that are context only (already returned, or padding)
+        self.done = 0
+
+    def _inpaint_eye(self, eyes: list[torch.Tensor], holes: list[torch.Tensor], flip: bool) -> torch.Tensor:
+        """Returns half precision results."""
+        x = torch.stack(eyes).to(self.device).half()
+        hole = torch.stack(holes).to(self.device).float()
+        if flip:
+            # The models are trained for right-eye holes
+            x, hole = x.flip(-1), hole.flip(-1)
+        mask = prepare_mask(hole, self.holes)
+        N, _, h, w = x.shape
+        if self.max_pixels is None or h * w <= self.max_pixels:
+            with autocast(device=self.device):
+                out = self.model.infer(x.float(), mask).clamp(0, 1).half()
+        else:
+            # Full resolution work is done one frame at a time to limit memory
+            scale = math.sqrt(self.max_pixels / (h * w))
+            size = (max(round(h * scale), 2), max(round(w * scale), 2))
+            x_small = torch.cat(
+                [
+                    F.interpolate(x[i : i + 1].float(), size=size, mode="bilinear", antialias=True, align_corners=False)
+                    for i in range(N)
+                ]
+            )
+            mask_small = (F.interpolate(mask, size=size, mode="area") > 0).float()
+            with autocast(device=self.device):
+                out_small = self.model.infer(x_small, mask_small)
+            del x_small
+            out = torch.empty_like(x)
+            for i in range(N):
+                up = F.interpolate(out_small[i : i + 1].float(), size=(h, w), mode="bilinear", align_corners=False)
+                m = mask[i : i + 1]
+                # Keep full resolution pixels outside the holes
+                k = self.blend_size
+                soft = F.avg_pool2d(m, k, stride=1, padding=k // 2, count_include_pad=False)
+                soft = (soft + m).clamp(0, 1)
+                out[i] = torch.lerp(x[i : i + 1].float(), up, soft).clamp(0, 1)[0].half()
+        return out.flip(-1) if flip else out
+
+    def _inpaint(self, frames: list[EyePair]) -> list[EyePair]:
+        left_holes = [f.left_hole for f in frames if f.left_hole is not None]
+        right_holes = [f.right_hole for f in frames if f.right_hole is not None]
+        assert len(left_holes) == len(frames) and len(right_holes) == len(frames)
+        left = self._inpaint_eye([f.left for f in frames], left_holes, flip=True)
+        right = self._inpaint_eye([f.right for f in frames], right_holes, flip=False)
+        return [EyePair(left=left[i], right=right[i], sg=f.sg) for i, f in enumerate(frames)]
+
+    @torch.inference_mode()
+    def push(self, frame: EyePair) -> list[EyePair]:
+        assert frame.left_hole is not None and frame.right_hole is not None
+        store = torch.device("cpu") if self.offload else frame.left.device
+        frame = EyePair(
+            left=frame.left.half().to(store),
+            right=frame.right.half().to(store),
+            sg=frame.sg,
+            left_hole=frame.left_hole.half().to(store),
+            right_hole=frame.right_hole.half().to(store),
+        )
+        if not self.queue:
+            self.queue = [frame] * self.context
+            self.done = self.context
+        self.queue.append(frame)
+        if len(self.queue) < self.seq:
+            return []
+        out = self._inpaint(self.queue)[self.done : self.seq - self.context]
+        self.queue = self.queue[self.seq - 2 * self.context :]
+        self.done = self.context
+        return out
+
+    @torch.inference_mode()
+    def flush(self) -> list[EyePair]:
+        count = len(self.queue)
+        if count <= self.done:
+            self.queue = []
+            return []
+        frames = self.queue + [self.queue[-1]] * (self.seq - count)
+        out = self._inpaint(frames)[self.done : count]
+        self.queue = []
+        return out
