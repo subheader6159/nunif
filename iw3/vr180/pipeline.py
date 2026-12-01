@@ -4,7 +4,7 @@ import os
 import sys
 import threading
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from os import path
 from typing import Any
 
@@ -28,12 +28,23 @@ from .render import (
     MLBWWarper,
     RenderGeometry,
     compose_sbs,
+    compose_sbs_over,
     hole_mask,
     mlbw_divergence,
     render_eye,
     render_mask,
 )
 from .stereo import ShotMapping, StereoSettings, disparity_pixels, make_shot_mapping
+from .surround import (
+    ShotInput,
+    Surround,
+    SurroundSettings,
+    aligned_median,
+    build_surrounds,
+    erp360_canvas,
+    ray_cosine,
+    remove_subject,
+)
 
 OUTPUT_SUFFIX = "_180_LR"
 
@@ -77,6 +88,11 @@ class RenderOptions:
     pix_fmt: str = "yuv420p10le"
     start_time: str | None = None
     end_time: str | None = None
+    # Static surround (prototype). None = black around the video window
+    surround: SurroundSettings | None = None
+    # A finished 360x180 or 180x180 equirect panorama (3, H, W) for the surround, with the frame in the center at the
+    # display FOV (see surround_canvas_*). When given, the surround is not outpainted here
+    surround_panorama: torch.Tensor | None = None
 
 
 def display_focal(fov_deg: float) -> float:
@@ -109,19 +125,30 @@ class FrameRenderer:
         """color: (3, H, W), invd: (h, w) focal-normalized inverse depth."""
         color = color.float()
         H, W = color.shape[-2:]
+        surround = self.options.surround
         geom = RenderGeometry(
             src_h=H,
             src_w=W,
             fov_deg=fov,
             eye_size=eye_size,
             supersample=self.options.supersample,
-            edge_feather=self.options.edge_feather,
+            edge_feather=surround.blend if surround is not None else self.options.edge_feather,
         )
         ipd = self.options.settings.ipd
         p = invd.float() / src_focal
-        delta = disparity_pixels(mapping(p), geom.focal, ipd)
+        if surround is None:
+            q = mapping(p)
+            q_max = mapping.q_limit
+        else:
+            # The surround maps depth along viewing rays, so the window does the same to match it at the seam:
+            # real ray distance (source geometry) -> apparent ray distance -> apparent z (display geometry)
+            h, w = p.shape
+            cos_display = ray_cosine(w, h, geom.focal * w / W, p.device)
+            q = mapping(p * ray_cosine(w, h, src_focal * w, p.device)) / cos_display
+            q_max = mapping.q_limit / float(cos_display.min())
+        delta = disparity_pixels(q, geom.focal, ipd)
         # The hard limit of the mapping is constant for a video, so the model and its input scale are too
-        max_shift = disparity_pixels(torch.tensor(mapping.q_limit), geom.focal, ipd).item()
+        max_shift = disparity_pixels(torch.tensor(q_max), geom.focal, ipd).item()
         divergence = mlbw_divergence(max_shift, H, W)
         depth = (delta / max_shift).clamp(0, 1)
         if edge_dilation_is_enabled(self.options.edge_dilation):
@@ -172,6 +199,90 @@ def load_image(input_path: str) -> torch.Tensor:
     return TF.to_tensor(im.convert("RGB"))
 
 
+def plate_frame(x: torch.Tensor, settings: SurroundSettings) -> torch.Tensor:
+    """(3, H, W) float frame -> uint8 CPU copy at most `plate_size` on the long side, for the surround plate."""
+    h, w = x.shape[-2:]
+    scale = min(settings.plate_size / max(h, w), 1.0)
+    size = (max(round(h * scale), 1), max(round(w * scale), 1))
+    small = torch.nn.functional.interpolate(x[None].float(), size=size, mode="area")[0]
+    return (small.clamp(0, 1) * 255).round().to(torch.uint8).cpu()
+
+
+def surround_settings(settings: SurroundSettings, output_path: str) -> SurroundSettings:
+    if settings.cache_dir is not None:
+        return settings
+    return replace(settings, cache_dir=path.join(path.dirname(path.abspath(output_path)), "surround_cache"))
+
+
+def compose_frame(pair: EyePair, eye_size: int, surrounds: dict[int, Surround] | None) -> torch.Tensor:
+    if surrounds is None or pair.shot not in surrounds:
+        return compose_sbs(pair.left, pair.right, pair.sg, eye_size)
+    under_left, under_right = surrounds[pair.shot].eyes(pair.surround_shift, pair.surround_gain)
+    return compose_sbs_over(pair.left, pair.right, pair.sg, under_left, under_right)
+
+
+def image_mapping(
+    x: torch.Tensor, estimator: DepthEstimator, options: RenderOptions
+) -> tuple[torch.Tensor, FrameStats, float, ShotMapping]:
+    """Depth, statistics, display FOV and stereo mapping of a single image (3, H, W)."""
+    invd = estimator.infer_image(x)
+    stats = estimator.analyze(x, index=0, shot=0, invd=invd)
+    fov = clamp_fov(hfov_from_focal(stats.focal), options)
+    mapping = make_shot_mapping(
+        subject=stats.subject / stats.focal,
+        nearest=stats.near / stats.focal,
+        magnification=stats.focal / display_focal(fov),
+        settings=options.settings,
+    )
+    return invd, stats, fov, mapping
+
+
+def convert_image(
+    x: torch.Tensor,
+    estimator: DepthEstimator,
+    renderer: FrameRenderer,
+    options: RenderOptions,
+    cache_name: str = "image",
+    cache_dir: str | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Render an image (3, H, W) as VR180. Returns the side-by-side frame (3, E, 2E) and a summary."""
+    x = x.to(estimator.device)
+    if options.autocrop:
+        x = AutoCrop.from_image(x, mode="black").crop(x)
+    invd, stats, fov, mapping = image_mapping(x, estimator, options)
+    eye_size = options.eye_size or options.eye_size_low_fps
+    surrounds = None
+    if options.surround is not None:
+        settings = options.surround
+        if settings.cache_dir is None and cache_dir is not None:
+            settings = replace(settings, cache_dir=cache_dir)
+        shot = ShotInput(frames=[plate_frame(x, settings)], source_focal=stats.focal, mapping=mapping)
+        surrounds = build_surrounds(
+            {0: shot},
+            fov,
+            x.shape[-1],
+            estimator,
+            settings,
+            options.settings.ipd,
+            eye_size,
+            cache_name=cache_name,
+            external=options.surround_panorama,
+        )
+    pair = renderer.render(x, invd, mapping, stats.focal, fov, eye_size)
+    inpainter = renderer.create_inpainter(video=False)
+    if inpainter is not None:
+        pair = inpainter.push(pair)[0]
+    out = compose_frame(pair, eye_size, surrounds)
+    return out, {
+        "source_hfov": hfov_from_focal(stats.focal),
+        "display_fov": fov,
+        "magnification": stats.focal / display_focal(fov),
+        "subject_distance": stats.focal / stats.subject,
+        "nearest_distance": stats.focal / max(stats.near, 1e-6),
+        "baseline_scale": mapping.scale,
+    }
+
+
 def process_image(
     input_path: str,
     output_path: str,
@@ -179,36 +290,58 @@ def process_image(
     renderer: FrameRenderer,
     options: RenderOptions,
 ) -> dict[str, float]:
-    device = estimator.device
-    x = load_image(input_path).to(device)
-    if options.autocrop:
-        x = AutoCrop.from_image(x, mode="black").crop(x)
-    invd = estimator.infer_image(x)
-    stats = estimator.analyze(x, index=0, shot=0, invd=invd)
-    fov = clamp_fov(hfov_from_focal(stats.focal), options)
-    magnification = stats.focal / display_focal(fov)
-    mapping = make_shot_mapping(
-        subject=stats.subject / stats.focal,
-        nearest=stats.near / stats.focal,
-        magnification=magnification,
-        settings=options.settings,
+    x = load_image(input_path)
+    cache_dir = path.join(path.dirname(path.abspath(output_path)), "surround_cache")
+    out, info = convert_image(
+        x, estimator, renderer, options, cache_name=path.splitext(path.basename(input_path))[0], cache_dir=cache_dir
     )
-    eye_size = options.eye_size or options.eye_size_low_fps
-    pair = renderer.render(x, invd, mapping, stats.focal, fov, eye_size)
-    inpainter = renderer.create_inpainter(video=False)
-    if inpainter is not None:
-        pair = inpainter.push(pair)[0]
-    out = compose_sbs(pair.left, pair.right, pair.sg, eye_size)
     os.makedirs(path.dirname(path.abspath(output_path)), exist_ok=True)
     TF.to_pil_image(out.cpu()).save(output_path)
-    return {
-        "source_hfov": hfov_from_focal(stats.focal),
-        "display_fov": fov,
-        "magnification": magnification,
-        "subject_distance": stats.focal / stats.subject,
-        "nearest_distance": stats.focal / max(stats.near, 1e-6),
-        "baseline_scale": mapping.scale,
-    }
+    return info
+
+
+def surround_canvas_image(
+    x: torch.Tensor, estimator: DepthEstimator, options: RenderOptions, width: int
+) -> tuple[torch.Tensor, float]:
+    """Canvas for panorama outpainting models: a 360x180 equirect (3, width // 2, width), green except for the image
+    (3, H, W) in the center at the display FOV. Returns the canvas and the display FOV."""
+    settings = options.surround or SurroundSettings()
+    x = x.to(estimator.device)
+    if options.autocrop:
+        x = AutoCrop.from_image(x, mode="black").crop(x)
+    _, _, fov, _ = image_mapping(x, estimator, options)
+    plate = plate_frame(x, settings).to(estimator.device).float() / 255
+    if settings.remove_subject:
+        plate = remove_subject(plate, estimator, settings)
+    return erp360_canvas(plate, fov, width), fov
+
+
+def surround_canvas_video(
+    input_path: str,
+    estimator: DepthEstimator,
+    options: RenderOptions,
+    width: int,
+    stop_event: threading.Event | None = None,
+    tqdm_fn: Any = None,
+) -> tuple[torch.Tensor, float]:
+    """Like surround_canvas_image, for a video from a static camera. The frame is the median of sampled frames.
+    The display FOV is the one process_video uses with the same options (single shot)."""
+    settings = options.surround or SurroundSettings()
+    options = replace(options, surround=settings, scene_detect=False)
+    fps = get_output_fps(input_path, options.max_fps)
+    vf = detect_crop_filter(input_path, options, estimator.device, stop_event, tqdm_fn)
+    frames: dict[int, list[torch.Tensor]] = {}
+    stats, frame_count = analyze_video(input_path, estimator, set(), vf, options, fps, stop_event, tqdm_fn, frames)
+    if not stats or not frames:
+        raise RuntimeError(f"{input_path}: no frames decoded")
+    plan = build_plan(stats, frame_count, fps, options)
+    picked = frames[0]
+    step = max(len(picked) / max(settings.plate_frames, 1), 1.0)
+    picked = [picked[int(i * step)] for i in range(min(len(picked), max(settings.plate_frames, 1)))]
+    plate = aligned_median(picked, estimator.device)
+    if settings.remove_subject:
+        plate = remove_subject(plate, estimator, settings)
+    return erp360_canvas(plate, plan.display_fov, width), plan.display_fov
 
 
 @dataclass
@@ -381,7 +514,9 @@ def analyze_video(
     fps: float,
     stop_event: threading.Event | None = None,
     tqdm_fn: Any = None,
+    plate_frames: dict[int, list[torch.Tensor]] | None = None,
 ) -> tuple[list[FrameStats], int]:
+    """plate_frames: when given, filled with downscaled copies of the sampled frames of each shot."""
     interval = max(int(round(fps / options.analysis_fps)), 1)
     stats: list[FrameStats] = []
     index = 0
@@ -396,6 +531,8 @@ def analyze_video(
         if shot_start or index - last_sample >= interval:
             x = VU.to_tensor(frame, device=estimator.device)[:3].float()
             stats.append(estimator.analyze(x, index=index, shot=shot))
+            if plate_frames is not None and options.surround is not None:
+                plate_frames.setdefault(shot, []).append(plate_frame(x, options.surround))
             last_sample = index
         shot_start = False
         if frame.pts in segment_pts:
@@ -444,6 +581,14 @@ def make_codec_options(codec: str, options: RenderOptions, device: torch.device)
     }
 
 
+def source_width(input_path: str, vf: str) -> int:
+    """Width of the decoded frames, after the autocrop filter."""
+    if vf.startswith("crop="):
+        fields = dict(item.split("=") for item in vf[len("crop=") :].split(":"))
+        return int(fields["w"])
+    return int(VU.VideoMetadata.from_file(input_path).width)
+
+
 def select_video_codec(options: RenderOptions) -> str:
     if options.video_codec:
         return options.video_codec
@@ -459,10 +604,12 @@ class RenderCallback:
         segment_pts: set[int],
         options: RenderOptions,
         eye_size: int,
+        surrounds: dict[int, Surround] | None = None,
     ):
         self.estimator = estimator
         self.renderer = renderer
         self.plan = plan
+        self.surrounds = surrounds
         self.segment_pts = segment_pts
         self.options = options
         self.eye_size = eye_size
@@ -474,7 +621,7 @@ class RenderCallback:
 
     def _compose(self, pairs: list[EyePair]) -> Iterator[torch.Tensor]:
         for pair in pairs:
-            yield compose_sbs(pair.left, pair.right, pair.sg, self.eye_size)
+            yield compose_frame(pair, self.eye_size, self.surrounds)
 
     def _render(self, depths: torch.Tensor | None) -> Iterator[torch.Tensor]:
         if depths is None:
@@ -484,9 +631,15 @@ class RenderCallback:
             if self.inpainter is not None and shot != self.render_shot:
                 # Do not use frames across a scene cut as inpainting context
                 yield from self._compose(self.inpainter.flush())
+            surround = self.surrounds.get(shot) if self.surrounds is not None else None
+            if surround is not None and (shot != self.render_shot or index == 0):
+                surround.reset()
             self.render_shot = shot
             mapping, focal = self.plan.frame_mapping(index, shot, self.options.settings)
             pair = self.renderer.render(color, invd, mapping, focal, self.plan.display_fov, self.eye_size)
+            pair.shot = shot
+            if surround is not None and self.options.surround is not None:
+                pair.surround_shift, pair.surround_gain = surround.update(color, self.options.surround)
             if self.inpainter is None:
                 yield from self._compose([pair])
             else:
@@ -537,12 +690,38 @@ def process_video(
     vf = detect_crop_filter(input_path, options, device, stop_event, tqdm_fn)
     if stopped():
         return {}
-    stats, frame_count = analyze_video(input_path, estimator, segment_pts, vf, options, fps, stop_event, tqdm_fn)
+    plate_frames: dict[int, list[torch.Tensor]] | None = {} if options.surround is not None else None
+    stats, frame_count = analyze_video(
+        input_path, estimator, segment_pts, vf, options, fps, stop_event, tqdm_fn, plate_frames
+    )
     if stopped():
         return {}
     if not stats:
         raise RuntimeError(f"{input_path}: no frames decoded")
     plan = build_plan(stats, frame_count, fps, options)
+    surrounds = None
+    if options.surround is not None and plate_frames:
+        settings = surround_settings(options.surround, output_path)
+        inputs = {}
+        for shot, samples in plan.shots.items():
+            frames = plate_frames.get(shot, [])
+            if not frames:
+                continue
+            step = max(len(frames) / max(settings.plate_frames, 1), 1.0)
+            picked = [frames[int(i * step)] for i in range(min(len(frames), max(settings.plate_frames, 1)))]
+            mapping, _ = plan.frame_mapping(samples.index[len(samples.index) // 2], shot, options.settings)
+            inputs[shot] = ShotInput(frames=picked, source_focal=samples.focal, mapping=mapping)
+        surrounds = build_surrounds(
+            inputs,
+            plan.display_fov,
+            source_width=source_width(input_path, vf),
+            estimator=estimator,
+            settings=settings,
+            ipd=options.settings.ipd,
+            eye_size=eye_size,
+            cache_name=path.splitext(path.basename(input_path))[0],
+            external=options.surround_panorama,
+        )
     codec = select_video_codec(options)
     estimator.model.reset()
 
@@ -560,7 +739,7 @@ def process_video(
         )
 
     os.makedirs(path.dirname(path.abspath(output_path)), exist_ok=True)
-    callback = RenderCallback(estimator, renderer, plan, segment_pts, options, eye_size)
+    callback = RenderCallback(estimator, renderer, plan, segment_pts, options, eye_size, surrounds)
     VU.process_video(
         input_path,
         output_path,

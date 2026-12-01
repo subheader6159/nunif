@@ -78,13 +78,18 @@ class SubjectEstimator:
         self.device = device
 
     @torch.inference_mode()
-    def __call__(self, rgb: torch.Tensor, invd: torch.Tensor) -> float:
-        """rgb: (3, H, W), invd: (h, w). Returns the subject inverse depth in invd units."""
+    def saliency(self, rgb: torch.Tensor, invd: torch.Tensor) -> torch.Tensor:
+        """rgb: (3, H, W), invd: (h, w). Returns the salient object probability (h, w)."""
         lo, hi = invd.min(), invd.max()
         depth = ((invd - lo) / (hi - lo).clamp(min=1e-6))[None, None]
         with autocast(self.device):
             saliency, _ = self.model.infer(rgb.unsqueeze(0), depth)
-        saliency = F.interpolate(saliency.float(), size=invd.shape, mode="bilinear", align_corners=False)[0, 0]
+        return F.interpolate(saliency.float(), size=invd.shape, mode="bilinear", align_corners=False)[0, 0]
+
+    @torch.inference_mode()
+    def __call__(self, rgb: torch.Tensor, invd: torch.Tensor) -> float:
+        """rgb: (3, H, W), invd: (h, w). Returns the subject inverse depth in invd units."""
+        saliency = self.saliency(rgb, invd)
         mask = saliency > self.settings.saliency_threshold
         if mask.float().mean() < self.settings.min_salient_fraction:
             return center_weighted_subject(invd, self.settings)
@@ -113,6 +118,13 @@ class DepthEstimator:
         if model.model is None:
             raise RuntimeError(f"Failed to load {model_type}")
         return cls(model, analysis)
+
+    def to(self, device: torch.device) -> None:
+        """Move the models, e.g. to the CPU while another model needs the GPU. `self.device` stays the compute
+        device, so move them back before inference."""
+        for module in (self.model.model, self.fov_model, self.subject_model.model):
+            if module is not None:
+                module.to(device)
 
     @torch.inference_mode()
     def estimate_fov(self, x: torch.Tensor) -> tuple[float, float]:

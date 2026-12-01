@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
@@ -105,16 +106,16 @@ class EyeInpainter:
         assert len(left_holes) == len(frames) and len(right_holes) == len(frames)
         left = self._inpaint_eye([f.left for f in frames], left_holes, flip=True)
         right = self._inpaint_eye([f.right for f in frames], right_holes, flip=False)
-        return [EyePair(left=left[i], right=right[i], sg=f.sg) for i, f in enumerate(frames)]
+        return [replace(f, left=left[i], right=right[i], left_hole=None, right_hole=None) for i, f in enumerate(frames)]
 
     @torch.inference_mode()
     def push(self, frame: EyePair) -> list[EyePair]:
         assert frame.left_hole is not None and frame.right_hole is not None
         store = torch.device("cpu") if self.offload else frame.left.device
-        frame = EyePair(
+        frame = replace(
+            frame,
             left=frame.left.half().to(store),
             right=frame.right.half().to(store),
-            sg=frame.sg,
             left_hole=frame.left_hole.half().to(store),
             right_hole=frame.right_hole.half().to(store),
         )

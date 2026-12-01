@@ -167,3 +167,75 @@ def test_vr180_hole_mask() -> None:
     expected_left[40:50] = 1
     assert torch.equal(right, expected_right)
     assert torch.equal(left, expected_left)
+
+
+def test_vr180_surround_projection_round_trip() -> None:
+    from iw3.vr180.surround import panorama_to_view, rotation, view_to_panorama
+
+    g = torch.Generator().manual_seed(0)
+    pano = F.interpolate(torch.rand((1, 3, 32, 32), generator=g), size=(512, 512), mode="bicubic")[0].clamp(0, 1)
+    rot = rotation(30.0, -20.0, torch.device("cpu"))
+    view = panorama_to_view(pano, rot, 256, 256, 128.0)
+    back, valid = view_to_panorama(view, rot, 128.0, 512)
+    inner = valid.bool() & (F.max_pool2d(1 - valid[None], 9, stride=1, padding=4)[0] == 0)
+    assert float(inner.float().mean()) > 0.05
+    assert float((back - pano).abs()[inner.expand_as(back)].mean()) < 0.02
+
+
+def test_vr180_surround_disparity() -> None:
+    # A sphere at 2 m around the viewer: at the center, the eyes see it with the disparity of a real point at 2 m
+    from iw3.vr180.surround import render_surround_eye
+
+    E, S, distance, ipd = 512, 512, 2.0, 0.063
+    g = torch.Generator().manual_seed(0)
+    pano = F.interpolate(torch.rand((1, 3, 64, 64), generator=g), size=(S, S), mode="bicubic")[0].clamp(0, 1)
+    alpha = torch.ones((1, S, S))
+    q = torch.full((1, S, S), 1.0 / distance)
+    left = render_surround_eye(pano, alpha, q, -1.0, ipd, E, supersample=2)
+    right = render_surround_eye(pano, alpha, q, 1.0, ipd, E, supersample=2)
+    expected = 2 * math.atan(ipd * 0.5 / distance) * E / math.pi
+    row, col, half = E // 2, E // 2 + round(expected / 2), 12
+    patch = left[:, row - half : row + half, col - half : col + half]
+    costs = []
+    for s in range(0, 2 * math.ceil(expected) + 1):
+        candidate = right[:, row - half : row + half, col - s - half : col - s + half]
+        costs.append(float(((patch - candidate) ** 2).mean()))
+    measured = min(range(len(costs)), key=lambda i: costs[i])
+    assert abs(measured - expected) <= 1.0
+
+
+def test_vr180_surround_tracking() -> None:
+    from iw3.vr180.surround import TrackingReference, push_pull_fill, translate
+
+    g = torch.Generator().manual_seed(0)
+    plate = F.interpolate(torch.rand((1, 3, 48, 48), generator=g), size=(384, 384), mode="bicubic")[0].clamp(0, 1)
+    ref = TrackingReference(plate, size=384)
+    dx, dy, gain = ref.measure(translate(plate, 3.0, -2.0) * 1.1)
+    assert abs(dx - 3.0) < 0.5 and abs(dy + 2.0) < 0.5
+    assert bool(((gain - 1.1).abs() < 0.05).all())
+    hole = torch.zeros((1, 384, 384))
+    hole[:, 100:200, 120:260] = 1
+    filled = push_pull_fill(plate, hole)
+    assert not bool(torch.isnan(filled).any())
+    assert torch.equal(filled[:, :50], plate[:, :50])
+
+
+def test_vr180_surround_canvas_and_panorama_front() -> None:
+    from iw3.vr180.surround import erp360_canvas, panorama_front
+
+    g = torch.Generator().manual_seed(0)
+    plate = F.interpolate(torch.rand((1, 3, 16, 16), generator=g), size=(256, 256), mode="bicubic")[0].clamp(0, 1)
+    canvas = erp360_canvas(plate, 60.0, 1024)
+    assert tuple(canvas.shape) == (3, 512, 1024)
+    assert torch.equal(canvas[:, 5, 5], torch.tensor([0.0, 1.0, 0.0]))
+    # The center of the canvas is the center of the plate
+    assert float((canvas[:, 256, 512] - plate[:, 128, 128]).abs().max()) < 0.05
+    # A 60 degree frame covers 1/6 of the 360 degree width
+    covered = (canvas[1] < 0.999) | (canvas[0] > 0.001)
+    width = int(covered[256].sum())
+    assert abs(width - 1024 / 6) < 4
+
+    front = F.interpolate(torch.rand((1, 3, 32, 32), generator=g), size=(256, 256), mode="bicubic")[0].clamp(0, 1)
+    pano360 = torch.zeros((3, 256, 512))
+    pano360[:, :, 128:384] = front
+    assert float((panorama_front(pano360, 256) - front).abs().mean()) < 0.01

@@ -13,6 +13,8 @@ from .render import STEREO_MODELS
 from .stereo import StereoSettings
 
 if TYPE_CHECKING:
+    import torch
+
     from .depth import AnalysisSettings
     from .pipeline import RenderOptions
 
@@ -26,12 +28,27 @@ def odd_int(value: str) -> int:
     return v
 
 
+def view_list(value: str) -> tuple[tuple[float, float], ...]:
+    try:
+        views = tuple((float(a), float(b)) for a, b in (item.split(",") for item in value.split(";") if item.strip()))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value}: expected yaw,pitch;yaw,pitch;...") from None
+    if not views:
+        raise argparse.ArgumentTypeError("no views")
+    return views
+
+
+def format_views(views: tuple[tuple[float, float], ...]) -> str:
+    return ";".join(f"{yaw:g},{pitch:g}" for yaw, pitch in views)
+
+
 def create_parser() -> argparse.ArgumentParser:
     from .depth import AnalysisSettings
     from .pipeline import RenderOptions
     from .render import HoleSettings
+    from .surround import SurroundSettings
 
-    S, A, H, R = StereoSettings, AnalysisSettings, HoleSettings, RenderOptions
+    S, A, H, R, U = StereoSettings, AnalysisSettings, HoleSettings, RenderOptions, SurroundSettings
     parser = argparse.ArgumentParser(
         description="Render 2D images/videos as VR180 (180x180 equirectangular, side-by-side) stereo",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -212,6 +229,110 @@ def create_parser() -> argparse.ArgumentParser:
         "--pix-fmt", type=str, default=R.pix_fmt, choices=["yuv420p10le", "yuv420p"], help="output pixel format"
     )
 
+    g = parser.add_argument_group("surround (prototype, static cameras)")
+    g.add_argument(
+        "--surround", action="store_true", help="fill the view around the video with an outpainted stereo panorama"
+    )
+    g.add_argument(
+        "--surround-panorama",
+        type=str,
+        help=(
+            "use this finished 360x180 (2:1) or 180x180 (1:1) equirect panorama instead of outpainting. "
+            "The frame must be in its center at the display FOV (pass the same --fov)"
+        ),
+    )
+    g.add_argument(
+        "--no-surround-paste-plate",
+        action="store_true",
+        help="do not put the original frame back into the panorama under the video window",
+    )
+    g.add_argument("--surround-prompt", type=str, default=U.prompt, help="description of the scene, for outpainting")
+    g.add_argument(
+        "--surround-base-model",
+        type=str,
+        default=U.base_model,
+        help="diffusers repository or folder with the Flux Fill text encoders, VAE and scheduler",
+    )
+    g.add_argument(
+        "--surround-transformer",
+        type=str,
+        default=U.transformer,
+        help="Flux Fill transformer: local .gguf/.safetensors file or <user>/<repo>/<file> on Hugging Face",
+    )
+    g.add_argument("--surround-steps", type=int, default=U.steps, help="outpainting sampling steps")
+    g.add_argument("--surround-guidance", type=float, default=U.guidance, help="outpainting guidance scale")
+    g.add_argument(
+        "--surround-precision",
+        type=str,
+        default=U.precision,
+        choices=["auto", "float16", "bfloat16", "float32"],
+        help="outpainting compute precision. auto: bfloat16 on GPUs that support it natively, else float16",
+    )
+    g.add_argument(
+        "--surround-offload",
+        type=str,
+        default=U.offload,
+        choices=["group", "none"],
+        help="group: stream the outpainting model from CPU memory (small GPUs). none: keep it on the GPU",
+    )
+    g.add_argument("--surround-seed", type=int, default=U.seed, help="outpainting random seed")
+    g.add_argument("--surround-view-size", type=int, default=U.view_size, help="outpainting view size (pixels)")
+    g.add_argument("--surround-view-fov", type=float, default=U.view_fov, help="outpainting view FOV (degrees)")
+    g.add_argument(
+        "--surround-views",
+        type=view_list,
+        default=U.views,
+        help=f"outpainting view directions in order, yaw,pitch;... (degrees, pitch > 0 looks down). "
+        f"default: {format_views(U.views)}",
+    )
+    g.add_argument(
+        "--surround-panorama-size", type=int, default=U.panorama_size, help="panorama resolution per 180 degrees"
+    )
+    g.add_argument(
+        "--surround-mask-grow",
+        type=int,
+        default=U.mask_grow,
+        help="known pixels next to a hole that are regenerated for a smooth continuation (view pixels)",
+    )
+    g.add_argument(
+        "--surround-blend", type=float, default=U.blend, help="video/surround blend width (source width scale)"
+    )
+    g.add_argument(
+        "--surround-lat-limit", type=float, default=U.lat_limit, help="the surround fades out beyond this latitude"
+    )
+    g.add_argument("--surround-fade", type=float, default=U.fade, help="surround fade width (degrees)")
+    g.add_argument(
+        "--surround-plate-frames", type=int, default=U.plate_frames, help="frames per shot in the median plate"
+    )
+    g.add_argument("--surround-plate-size", type=int, default=U.plate_size, help="plate resolution (long side, pixels)")
+    g.add_argument(
+        "--no-surround-remove-subject",
+        action="store_true",
+        help="show the subject to the outpainting model (it may then copy people into the surroundings)",
+    )
+    g.add_argument(
+        "--surround-subject-margin",
+        type=float,
+        default=U.subject_margin,
+        help="margin around the hidden subject (plate width scale)",
+    )
+    g.add_argument("--no-surround-track-drift", action="store_true", help="do not move the surround with camera drift")
+    g.add_argument(
+        "--no-surround-color-match", action="store_true", help="do not match the surround to exposure changes"
+    )
+    g.add_argument(
+        "--surround-track-smooth",
+        type=float,
+        default=U.track_smooth,
+        help="smoothing of the drift and exposure estimates (0 = none)",
+    )
+    g.add_argument("--surround-supersample", type=int, default=U.supersample, help="surround supersampling factor")
+    g.add_argument(
+        "--surround-cache-dir",
+        type=str,
+        help="where outpainted panoramas are cached and saved. default: surround_cache next to the output",
+    )
+
     g = parser.add_argument_group("GPU memory")
     g.add_argument(
         "--no-bframes",
@@ -253,12 +374,51 @@ def list_inputs(input_path: str) -> list[str]:
     return [input_path]
 
 
+def load_panorama(file: str) -> "torch.Tensor":
+    from PIL import Image
+    from torchvision.transforms import functional as TF
+
+    with Image.open(file) as im:
+        return TF.to_tensor(im.convert("RGB"))
+
+
 def build_options(args: argparse.Namespace) -> tuple["RenderOptions", "AnalysisSettings"]:
     """RenderOptions and AnalysisSettings from parsed command line arguments."""
     from .depth import AnalysisSettings
     from .pipeline import RenderOptions
     from .render import HoleSettings
+    from .surround import SurroundSettings
 
+    surround = None
+    if args.surround or args.surround_panorama:
+        surround = SurroundSettings(
+            prompt=args.surround_prompt,
+            base_model=args.surround_base_model,
+            transformer=args.surround_transformer,
+            steps=args.surround_steps,
+            guidance=args.surround_guidance,
+            offload=args.surround_offload,
+            precision=args.surround_precision,
+            seed=args.surround_seed,
+            view_size=args.surround_view_size,
+            view_fov=args.surround_view_fov,
+            views=args.surround_views,
+            panorama_size=args.surround_panorama_size,
+            mask_grow=args.surround_mask_grow,
+            blend=args.surround_blend,
+            paste_plate=not args.no_surround_paste_plate,
+            lat_limit=args.surround_lat_limit,
+            fade=args.surround_fade,
+            plate_frames=args.surround_plate_frames,
+            plate_size=args.surround_plate_size,
+            remove_subject=not args.no_surround_remove_subject,
+            subject_margin=args.surround_subject_margin,
+            track_drift=not args.no_surround_track_drift,
+            color_match=not args.no_surround_color_match,
+            track_smooth=args.surround_track_smooth,
+            supersample=args.surround_supersample,
+            cache_dir=args.surround_cache_dir,
+        )
     options = RenderOptions(
         settings=StereoSettings(
             ipd=args.ipd,
@@ -315,6 +475,8 @@ def build_options(args: argparse.Namespace) -> tuple["RenderOptions", "AnalysisS
         pix_fmt=args.pix_fmt,
         start_time=args.start_time,
         end_time=args.end_time,
+        surround=surround,
+        surround_panorama=load_panorama(args.surround_panorama) if args.surround_panorama else None,
     )
     analysis = AnalysisSettings(
         near_quantile=args.near_quantile,

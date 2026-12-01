@@ -244,6 +244,27 @@ class EyePair:
     sg: SampleGrid
     left_hole: torch.Tensor | None = None  # (1, h, w) disocclusion coverage
     right_hole: torch.Tensor | None = None
+    shot: int = 0
+    # Surround drift compensation (equirect pixels) and exposure gain for this frame
+    surround_shift: tuple[float, float] = (0.0, 0.0)
+    surround_gain: torch.Tensor | None = None
+
+
+def compose_sbs_over(
+    left: torch.Tensor,
+    right: torch.Tensor,
+    sg: SampleGrid,
+    under_left: torch.Tensor,
+    under_right: torch.Tensor,
+) -> torch.Tensor:
+    """Blend both eyes' window crops over full 180x180 eye images (3, E, E). Returns the side-by-side frame."""
+    E = under_left.shape[-1]
+    out = torch.cat([under_left, under_right], dim=-1).float()
+    a = sg.alpha
+    for crop, x0 in ((left, sg.x0), (right, E + sg.x0)):
+        x1 = x0 + (sg.x1 - sg.x0)
+        out[:, sg.y0 : sg.y1, x0:x1] = torch.lerp(out[:, sg.y0 : sg.y1, x0:x1], crop.float(), a)
+    return out
 
 
 def compose_sbs(
