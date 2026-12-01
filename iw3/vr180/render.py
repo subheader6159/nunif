@@ -244,6 +244,8 @@ class EyePair:
     sg: SampleGrid
     left_hole: torch.Tensor | None = None  # (1, h, w) disocclusion coverage
     right_hole: torch.Tensor | None = None
+    # Source view rendered into the window without disparity, for inpainting models that need it
+    center: torch.Tensor | None = None
     shot: int = 0
     # Surround drift compensation (equirect pixels) and exposure gain for this frame
     surround_shift: tuple[float, float] = (0.0, 0.0)

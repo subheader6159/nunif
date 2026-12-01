@@ -12,7 +12,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from nunif.device import autocast
+from nunif.device import autocast, create_device
 from nunif.models import load_model
 
 from ..inpaint_utils import load_image_inpaint_model, load_video_inpaint_model
@@ -64,14 +64,29 @@ def _load_rowan3d(video: bool, device_id: int) -> Any:
     return model.eval()
 
 
-# Inpainting model name -> loader(video, device_id). Models take (x, mask) through infer(), like iw3's models
+def _m2svid_loader(full_attention: bool) -> Callable[[bool, int], Any]:
+    def load(video: bool, device_id: int) -> Any:
+        from .m2svid import load_m2svid
+
+        return load_m2svid(full_attention, create_device(device_id))
+
+    return load
+
+
+# Inpainting model name -> loader(video, device_id). Models take (x, mask) through infer(), like iw3's models.
+# Models with needs_reference also take the source view rendered into the eye window: infer(x, mask, reference)
 INPAINT_MODELS: dict[str, Callable[[bool, int], Any]] = {
     # iw3's default (light_inpaint_v1 / light_video_inpaint_v1)
     "iw3_light": _load_iw3_light,
     # Rowan3D/iw3-inpaint: larger model trained for wide disocclusions
     "rowan3d_high_depth": _load_rowan3d,
+    # google-research/m2svid: Stable Video Diffusion based stereo inpainting, with full attention for hole tokens
+    "m2svid": _m2svid_loader(True),
+    "m2svid_no_full_attention": _m2svid_loader(False),
 }
 DEFAULT_INPAINT_MODEL = "iw3_light"
+# Models that need EyePair.center
+REFERENCE_MODELS = frozenset({"m2svid", "m2svid_no_full_attention"})
 
 
 def load_inpaint_model(name: str, video: bool, device_id: int) -> Any:
@@ -117,6 +132,7 @@ class EyeInpainter:
             raise ValueError("blend_size must be a positive odd number")
         device_id = (device.index or 0) if device.type == "cuda" else -1
         self.model = load_inpaint_model(model, video, device_id)
+        self.needs_reference = bool(getattr(self.model, "needs_reference", False))
         if video:
             self.seq, self.context = VIDEO_SEQ, overlap
         else:
@@ -130,31 +146,49 @@ class EyeInpainter:
         # Leading frames of the queue that are context only (already returned, or padding)
         self.done = 0
 
-    def _inpaint_eye(self, eyes: list[torch.Tensor], holes: list[torch.Tensor], flip: bool) -> torch.Tensor:
+    def _infer(self, x: torch.Tensor, mask: torch.Tensor, reference: torch.Tensor | None) -> torch.Tensor:
+        with autocast(device=self.device):
+            if reference is None:
+                return self.model.infer(x, mask)
+            return self.model.infer(x, mask, reference)
+
+    def _inpaint_eye(
+        self,
+        eyes: list[torch.Tensor],
+        holes: list[torch.Tensor],
+        flip: bool,
+        references: list[torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Returns half precision results."""
         x = torch.stack(eyes).to(self.device).half()
         hole = torch.stack(holes).to(self.device).float()
+        ref = torch.stack(references).to(self.device).half() if references is not None else None
         if flip:
             # The models are trained for right-eye holes
             x, hole = x.flip(-1), hole.flip(-1)
+            ref = ref.flip(-1) if ref is not None else None
         mask = prepare_mask(hole, self.holes)
         N, _, h, w = x.shape
         if self.max_pixels is None or h * w <= self.max_pixels:
-            with autocast(device=self.device):
-                out = self.model.infer(x.float(), mask).clamp(0, 1).half()
+            out = self._infer(x.float(), mask, ref.float() if ref is not None else None).clamp(0, 1).half()
         else:
             # Full resolution work is done one frame at a time to limit memory
             scale = math.sqrt(self.max_pixels / (h * w))
             size = (max(round(h * scale), 2), max(round(w * scale), 2))
-            x_small = torch.cat(
-                [
-                    F.interpolate(x[i : i + 1].float(), size=size, mode="bilinear", antialias=True, align_corners=False)
-                    for i in range(N)
-                ]
-            )
+
+            def downscale(t: torch.Tensor) -> torch.Tensor:
+                return torch.cat(
+                    [
+                        F.interpolate(
+                            t[i : i + 1].float(), size=size, mode="bilinear", antialias=True, align_corners=False
+                        )
+                        for i in range(N)
+                    ]
+                )
+
+            x_small = downscale(x)
             mask_small = (F.interpolate(mask, size=size, mode="area") > 0).float()
-            with autocast(device=self.device):
-                out_small = self.model.infer(x_small, mask_small)
+            out_small = self._infer(x_small, mask_small, downscale(ref) if ref is not None else None)
             del x_small
             out = torch.empty_like(x)
             for i in range(N):
@@ -171,9 +205,16 @@ class EyeInpainter:
         left_holes = [f.left_hole for f in frames if f.left_hole is not None]
         right_holes = [f.right_hole for f in frames if f.right_hole is not None]
         assert len(left_holes) == len(frames) and len(right_holes) == len(frames)
-        left = self._inpaint_eye([f.left for f in frames], left_holes, flip=True)
-        right = self._inpaint_eye([f.right for f in frames], right_holes, flip=False)
-        return [replace(f, left=left[i], right=right[i], left_hole=None, right_hole=None) for i, f in enumerate(frames)]
+        references = None
+        if self.needs_reference:
+            references = [f.center for f in frames if f.center is not None]
+            assert len(references) == len(frames), "this inpainting model needs EyePair.center"
+        left = self._inpaint_eye([f.left for f in frames], left_holes, flip=True, references=references)
+        right = self._inpaint_eye([f.right for f in frames], right_holes, flip=False, references=references)
+        return [
+            replace(f, left=left[i], right=right[i], left_hole=None, right_hole=None, center=None)
+            for i, f in enumerate(frames)
+        ]
 
     @torch.inference_mode()
     def push(self, frame: EyePair) -> list[EyePair]:
@@ -185,6 +226,7 @@ class EyeInpainter:
             right=frame.right.half().to(store),
             left_hole=frame.left_hole.half().to(store),
             right_hole=frame.right_hole.half().to(store),
+            center=frame.center.half().to(store) if frame.center is not None else None,
         )
         if not self.queue:
             self.queue = [frame] * self.context

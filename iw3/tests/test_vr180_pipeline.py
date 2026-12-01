@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from iw3.vr180.inpaint import INPAINT_MODELS, EyeInpainter
+from iw3.vr180.inpaint import INPAINT_MODELS, REFERENCE_MODELS, EyeInpainter
 from iw3.vr180.render import (
     EyePair,
     HoleSettings,
@@ -172,7 +172,8 @@ def test_vr180_hole_mask() -> None:
     assert torch.equal(left, expected_left)
 
 
-@pytest.mark.parametrize("model", list(INPAINT_MODELS))
+# M2SVid (5 GB, large GPU) is covered by test_vr180_m2svid_tiles with a stand-in model
+@pytest.mark.parametrize("model", [name for name in INPAINT_MODELS if name not in REFERENCE_MODELS])
 @pytest.mark.parametrize("video", [False, True])
 def test_vr180_inpaint_models(model: str, video: bool) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -196,6 +197,35 @@ def test_vr180_inpaint_models(model: str, video: bool) -> None:
             diff = (eye.float() - color).abs().mean(dim=0)
             assert float(diff[:, :40].max()) < 0.01 and float(diff[:, 120:].max()) < 0.01
             assert float(diff[:, 75:85].mean()) > 0.01
+
+
+def test_vr180_m2svid_tiles() -> None:
+    from iw3.vr180.m2svid import M2SVidInpainter
+
+    calls = []
+
+    def fake_model(left: torch.Tensor, warped: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        # Stand-in for M2SVidModel: returns the left view, slightly brighter
+        assert left.shape[-2:] == (128, 128) and warped.shape == left.shape and mask.shape[1] == 1
+        # Holes are black in the warped view; the mask is dilated by 3 px beyond them
+        inner = -F.max_pool2d(-mask, 3, stride=1, padding=1) > 0.5
+        assert not bool(warped[inner.expand_as(warped)].any())
+        calls.append(left.shape[0])
+        return (left + 0.05).clamp(0, 1)
+
+    inpainter = M2SVidInpainter(fake_model, tile_size=128, overlap=32)  # type: ignore[arg-type]
+    eye = make_plane_texture(200, 300)
+    reference = torch.roll(eye, shifts=-6, dims=-1)
+    mask = torch.zeros((3, 1, 200, 300))
+    # In the overlap of the first two tile columns (x 0-128 and 96-224)
+    mask[:, :, 20:60, 100:110] = 1.0
+    out = inpainter.infer(eye.expand(3, -1, -1, -1), mask, reference.expand(3, -1, -1, -1))
+    assert out.shape == (3, 3, 200, 300) and torch.isfinite(out).all()
+    # Only tiles with holes are generated, all frames at once
+    assert len(calls) == 2 and calls == [3, 3]
+    diff = (out - eye).abs().mean(dim=1)
+    assert float(diff[:, 120:, :].max()) == 0.0 and float(diff[:, :, 150:].max()) == 0.0
+    assert float(diff[:, 30:50, 102:108].mean()) > 0.01
 
 
 def test_vr180_surround_projection_round_trip() -> None:

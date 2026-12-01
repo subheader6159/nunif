@@ -21,7 +21,7 @@ from .. import scene_boundary_cache as SceneBoundaryCache
 from ..dilation import dilate_edge, edge_dilation_is_enabled
 from ..hub_dir import HUB_MODEL_DIR
 from .depth import DepthEstimator, FrameStats, hfov_from_focal
-from .inpaint import DEFAULT_INPAINT_MODEL, EyeInpainter
+from .inpaint import DEFAULT_INPAINT_MODEL, REFERENCE_MODELS, EyeInpainter
 from .render import (
     EyePair,
     HoleSettings,
@@ -33,6 +33,7 @@ from .render import (
     mlbw_divergence,
     render_eye,
     render_mask,
+    shift_fields,
 )
 from .stereo import ShotMapping, StereoSettings, disparity_pixels, make_shot_mapping
 from .surround import (
@@ -163,6 +164,8 @@ class FrameRenderer:
             delta_depth = delta * (delta.shape[-1] / W)
             pair.left_hole = render_mask(hole_mask(delta_depth, -1.0, self.options.holes), geom)
             pair.right_hole = render_mask(hole_mask(delta_depth, 1.0, self.options.holes), geom)
+            if self.options.inpaint_model in REFERENCE_MODELS:
+                pair.center, _ = render_eye(color, shift_fields(torch.zeros_like(delta), 1.0, W), geom)
         return pair
 
     def create_inpainter(self, video: bool) -> EyeInpainter | None:

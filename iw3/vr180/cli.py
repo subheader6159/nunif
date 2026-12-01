@@ -172,7 +172,10 @@ def create_parser() -> argparse.ArgumentParser:
         type=str,
         default=R.inpaint_model,
         choices=list(INPAINT_MODELS),
-        help="inpainting model. rowan3d_high_depth: larger model trained for wide disocclusions",
+        help=(
+            "inpainting model. rowan3d_high_depth: larger model trained for wide disocclusions. "
+            "m2svid: video diffusion stereo inpainting (5 GB download, needs a large GPU)"
+        ),
     )
     g.add_argument(
         "--hole-span",
