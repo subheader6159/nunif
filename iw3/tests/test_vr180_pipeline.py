@@ -9,11 +9,14 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
+from iw3.vr180.inpaint import INPAINT_MODELS, EyeInpainter
 from iw3.vr180.render import (
+    EyePair,
     HoleSettings,
     MLBWWarper,
     RenderGeometry,
     compose_sbs,
+    get_sample_grid,
     hole_mask,
     mlbw_divergence,
     render_eye,
@@ -167,6 +170,32 @@ def test_vr180_hole_mask() -> None:
     expected_left[40:50] = 1
     assert torch.equal(right, expected_right)
     assert torch.equal(left, expected_left)
+
+
+@pytest.mark.parametrize("model", list(INPAINT_MODELS))
+@pytest.mark.parametrize("video", [False, True])
+def test_vr180_inpaint_models(model: str, video: bool) -> None:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    geom = RenderGeometry(src_h=128, src_w=128, fov_deg=60.0, eye_size=256, supersample=1, edge_feather=0.0)
+    sg = get_sample_grid(geom, device)
+    color = make_plane_texture(96, 160, device)
+    hole = torch.zeros((1, 96, 160), device=device)
+    hole[:, :, 70:90] = 1.0
+    frame = EyePair(left=color, right=color, sg=sg, left_hole=hole, right_hole=hole)
+    inpainter = EyeInpainter(device, video=video, holes=HoleSettings(), model=model)
+    count = 14 if video else 1
+    out = []
+    for _ in range(count):
+        out += inpainter.push(frame)
+    out += inpainter.flush()
+    assert len(out) == count
+    for pair in out:
+        for eye in (pair.left, pair.right):
+            assert eye.shape == color.shape and torch.isfinite(eye).all()
+            # Pixels far from the hole are kept, the hole is filled
+            diff = (eye.float() - color).abs().mean(dim=0)
+            assert float(diff[:, :40].max()) < 0.01 and float(diff[:, 120:].max()) < 0.01
+            assert float(diff[:, 75:85].mean()) > 0.01
 
 
 def test_vr180_surround_projection_round_trip() -> None:

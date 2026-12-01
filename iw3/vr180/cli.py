@@ -9,6 +9,7 @@ from nunif.utils.video import VIDEO_EXTENSIONS, pyav_init_cuda_primary_context
 
 from .. import models  # noqa: F401
 from ..depth_models.depth_pro2_model import DepthPro2Model
+from .inpaint import INPAINT_MODELS
 from .render import STEREO_MODELS
 from .stereo import StereoSettings
 
@@ -166,6 +167,13 @@ def create_parser() -> argparse.ArgumentParser:
 
     g = parser.add_argument_group("holes and inpainting")
     g.add_argument("--no-inpaint", action="store_true", help="disable disocclusion inpainting")
+    g.add_argument(
+        "--inpaint-model",
+        type=str,
+        default=R.inpaint_model,
+        choices=list(INPAINT_MODELS),
+        help="inpainting model. rowan3d_high_depth: larger model trained for wide disocclusions",
+    )
     g.add_argument(
         "--hole-span",
         type=float,
@@ -444,6 +452,7 @@ def build_options(args: argparse.Namespace) -> tuple["RenderOptions", "AnalysisS
         fov_max=args.fov_max,
         stereo_model=args.stereo_model,
         inpaint=not args.no_inpaint,
+        inpaint_model=args.inpaint_model,
         holes=HoleSettings(
             span=args.hole_span,
             min_width=args.hole_min_width,

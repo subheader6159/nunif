@@ -21,7 +21,7 @@ from .. import scene_boundary_cache as SceneBoundaryCache
 from ..dilation import dilate_edge, edge_dilation_is_enabled
 from ..hub_dir import HUB_MODEL_DIR
 from .depth import DepthEstimator, FrameStats, hfov_from_focal
-from .inpaint import EyeInpainter
+from .inpaint import DEFAULT_INPAINT_MODEL, EyeInpainter
 from .render import (
     EyePair,
     HoleSettings,
@@ -64,6 +64,7 @@ class RenderOptions:
     fov_max: float = 90.0
     stereo_model: str = "mlbw_l2"
     inpaint: bool = True
+    inpaint_model: str = DEFAULT_INPAINT_MODEL
     holes: HoleSettings = field(default_factory=HoleSettings)
     inpaint_overlap_frames: int = 3
     inpaint_blend_size: int = 7
@@ -176,6 +177,7 @@ class FrameRenderer:
                 max_pixels=self.options.inpaint_max_pixels,
                 blend_size=self.options.inpaint_blend_size,
                 offload=self.options.inpaint_offload,
+                model=self.options.inpaint_model,
             )
 
 

@@ -1,16 +1,83 @@
+import hashlib
 import math
+import os
+import shutil
+import tempfile
+import zipfile
+from collections.abc import Callable
 from dataclasses import replace
+from os import path
+from typing import Any
 
 import torch
 import torch.nn.functional as F
 
 from nunif.device import autocast
+from nunif.models import load_model
 
 from ..inpaint_utils import load_image_inpaint_model, load_video_inpaint_model
 from .render import EyePair, HoleSettings
 
-# Sequence length of the video inpainting model
+# Sequence length of the video inpainting models
 VIDEO_SEQ = 12
+
+# Rowan3D's model is only distributed inside the installer zip of its GitHub release
+ROWAN3D_URL = "https://github.com/Rowan3D/iw3-inpaint/releases/download/v1.0.1/iw3-inpaint-installer.zip"
+ROWAN3D_MEMBER = "iw3-inpaint-installer/models/Rowan_High-Depth_Inpaint_e789-Medium.pth"
+ROWAN3D_SHA256 = "484e2d2707c5a44b1fe3b3af76289dc9be411e25755f885459168ebcabc475ca"
+ROWAN3D_FILE = "rowan3d_high_depth_inpaint_e789_medium.pth"
+
+
+def _load_iw3_light(video: bool, device_id: int) -> Any:
+    if video:
+        return load_video_inpaint_model(None, device_id=device_id)
+    return load_image_inpaint_model(None, device_id=device_id)
+
+
+def _fetch_rowan3d() -> str:
+    """Path of the Rowan3D checkpoint in the torch hub directory, extracted from the release zip on first use."""
+    checkpoint_dir = path.join(torch.hub.get_dir(), "checkpoints")
+    model_path = path.join(checkpoint_dir, ROWAN3D_FILE)
+    if path.exists(model_path):
+        return model_path
+    os.makedirs(checkpoint_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=checkpoint_dir) as tmp_dir:
+        zip_path = path.join(tmp_dir, "installer.zip")
+        torch.hub.download_url_to_file(ROWAN3D_URL, zip_path, progress=True)
+        tmp_model = path.join(tmp_dir, ROWAN3D_FILE)
+        sha256 = hashlib.sha256()
+        with zipfile.ZipFile(zip_path) as zf, zf.open(ROWAN3D_MEMBER) as src, open(tmp_model, "wb") as dst:
+            while chunk := src.read(1 << 20):
+                sha256.update(chunk)
+                dst.write(chunk)
+        if sha256.hexdigest() != ROWAN3D_SHA256:
+            raise RuntimeError(f"{ROWAN3D_URL}: unexpected checkpoint hash {sha256.hexdigest()}")
+        shutil.move(tmp_model, model_path)
+    return model_path
+
+
+def _load_rowan3d(video: bool, device_id: int) -> Any:
+    # The import registers the architecture. There is only a video model; for images, infer() repeats the frame
+    from .models import nt_video_inpaint_v2  # noqa: F401
+
+    model, _ = load_model(_fetch_rowan3d(), device_ids=[device_id], weights_only=True)
+    return model.eval()
+
+
+# Inpainting model name -> loader(video, device_id). Models take (x, mask) through infer(), like iw3's models
+INPAINT_MODELS: dict[str, Callable[[bool, int], Any]] = {
+    # iw3's default (light_inpaint_v1 / light_video_inpaint_v1)
+    "iw3_light": _load_iw3_light,
+    # Rowan3D/iw3-inpaint: larger model trained for wide disocclusions
+    "rowan3d_high_depth": _load_rowan3d,
+}
+DEFAULT_INPAINT_MODEL = "iw3_light"
+
+
+def load_inpaint_model(name: str, video: bool, device_id: int) -> Any:
+    if name not in INPAINT_MODELS:
+        raise ValueError(f"unknown inpainting model {name!r}; choose from {', '.join(INPAINT_MODELS)}")
+    return INPAINT_MODELS[name](video, device_id)
 
 
 def prepare_mask(hole: torch.Tensor, settings: HoleSettings) -> torch.Tensor:
@@ -23,7 +90,7 @@ def prepare_mask(hole: torch.Tensor, settings: HoleSettings) -> torch.Tensor:
 
 
 class EyeInpainter:
-    """Fills the disoccluded regions of rendered eye crops with iw3's inpainting models.
+    """Fills the disoccluded regions of rendered eye crops with an inpainting model (see INPAINT_MODELS).
 
     In video mode, frames are inpainted in sequences of VIDEO_SEQ frames that overlap by `overlap` frames
     on both sides, so output is delayed. Call flush() at scene cuts and at the end.
@@ -42,17 +109,17 @@ class EyeInpainter:
         max_pixels: int | None = None,
         blend_size: int = 7,
         offload: bool = False,
+        model: str = DEFAULT_INPAINT_MODEL,
     ):
         if not 0 <= overlap < VIDEO_SEQ // 2:
             raise ValueError(f"overlap must be in [0, {VIDEO_SEQ // 2 - 1}]")
         if blend_size < 1 or blend_size % 2 == 0:
             raise ValueError("blend_size must be a positive odd number")
         device_id = (device.index or 0) if device.type == "cuda" else -1
+        self.model = load_inpaint_model(model, video, device_id)
         if video:
-            self.model = load_video_inpaint_model(None, device_id=device_id)
             self.seq, self.context = VIDEO_SEQ, overlap
         else:
-            self.model = load_image_inpaint_model(None, device_id=device_id)
             self.seq, self.context = 1, 0
         self.device = device
         self.holes = holes
