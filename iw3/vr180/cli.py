@@ -164,6 +164,12 @@ def create_parser() -> argparse.ArgumentParser:
     g.add_argument(
         "--edge-dilation", type=int, nargs="+", default=[2, 1], help="depth edge dilation loop count. <x> <y> or <xy>"
     )
+    g.add_argument(
+        "--max-divergence",
+        type=float,
+        default=R.max_divergence,
+        help="upper limit of the stereo model's divergence (iw3's training range: 10). nearer content is flattened",
+    )
 
     g = parser.add_argument_group("holes and inpainting")
     g.add_argument("--no-inpaint", action="store_true", help="disable disocclusion inpainting")
@@ -454,6 +460,7 @@ def build_options(args: argparse.Namespace) -> tuple["RenderOptions", "AnalysisS
         fov_min=args.fov_min,
         fov_max=args.fov_max,
         stereo_model=args.stereo_model,
+        max_divergence=args.max_divergence,
         inpaint=not args.no_inpaint,
         inpaint_model=args.inpaint_model,
         holes=HoleSettings(

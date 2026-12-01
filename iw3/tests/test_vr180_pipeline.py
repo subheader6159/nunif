@@ -140,6 +140,31 @@ def test_vr180_mlbw_disparity() -> None:
     assert abs(measured - expected) <= 1.5
 
 
+def test_vr180_depth_limit() -> None:
+    from iw3.vr180.pipeline import FrameRenderer, RenderOptions
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    options = RenderOptions(settings=StereoSettings(), inpaint=False, supersample=1)
+    renderer = FrameRenderer(options, device)
+    color = make_plane_texture(256, 256, device)
+    src_focal = 128 / math.tan(math.radians(60.0) / 2)
+    # Apparent inverse distance = scene inverse distance
+    mapping = ShotMapping(subject=1.0, gamma_subject=1.0, gamma_background=1.0, knee=0.5, scale=1.0, q_limit=10.0)
+
+    def render(distance: float) -> None:
+        invd = torch.full((64, 64), src_focal / distance, device=device)
+        renderer.render(color, invd, mapping, src_focal, 60.0, 256, q_max=1.25 / distance)
+
+    # Per-eye shift at 2 m is 3.5 px, within the limit of max_divergence 10 (12.8 px)
+    render(2.0)
+    assert renderer.depth_limit.limited_frames == 0 and renderer.depth_limit.message("x") is None
+    # At 0.3 m it would be 23 px: flattened to the limit, which is at 0.545 m
+    render(0.3)
+    assert renderer.depth_limit.frames == 2 and renderer.depth_limit.limited_frames == 1
+    assert renderer.depth_limit.distance is not None and abs(renderer.depth_limit.distance - 0.545) < 0.01
+    assert renderer.depth_limit.message("x") is not None
+
+
 def test_vr180_stereo_mapping() -> None:
     settings = StereoSettings()
     # Nearest content at 0.5 m is pushed back to the minimum distance

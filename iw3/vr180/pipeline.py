@@ -48,6 +48,8 @@ from .surround import (
 )
 
 OUTPUT_SUFFIX = "_180_LR"
+# Frames with at least this fraction of flattened pixels are counted in DepthLimitReport
+DEPTH_LIMIT_REPORT_FRACTION = 0.001
 
 
 @dataclass
@@ -64,6 +66,9 @@ class RenderOptions:
     fov_min: float = 60.0
     fov_max: float = 90.0
     stereo_model: str = "mlbw_l2"
+    # Upper limit of the stereo model's divergence (per-eye shift in % of the width, x2). iw3's MLBW models are trained
+    # up to 10 and break up into vertical streaks far beyond it; content that needs more is flattened
+    max_divergence: float = 10.0
     inpaint: bool = True
     inpaint_model: str = DEFAULT_INPAINT_MODEL
     holes: HoleSettings = field(default_factory=HoleSettings)
@@ -108,11 +113,31 @@ def clamp_fov(fov: float, options: RenderOptions) -> float:
     return min(max(fov, options.fov_min), options.fov_max)
 
 
+@dataclass
+class DepthLimitReport:
+    """Frames where content was flattened to keep the stereo model within options.max_divergence."""
+
+    frames: int = 0
+    limited_frames: int = 0
+    # Apparent distance (m) below which content was flattened
+    distance: float | None = None
+
+    def message(self, name: str) -> str | None:
+        if not self.limited_frames or self.distance is None:
+            return None
+        return (
+            f"{name}: in {self.limited_frames} of {self.frames} frames, content nearer than {self.distance:.2f} m was "
+            "flattened to keep the stereo model within max_divergence (beyond it, it breaks up into vertical "
+            "streaks). Increase min_distance, or lower depth_strength or roundness, to avoid it."
+        )
+
+
 class FrameRenderer:
     def __init__(self, options: RenderOptions, device: torch.device):
         self.options = options
         self.device = device
         self.warper = MLBWWarper(options.stereo_model, device)
+        self.depth_limit = DepthLimitReport()
 
     @torch.inference_mode()
     def render(
@@ -123,8 +148,11 @@ class FrameRenderer:
         src_focal: float,
         fov: float,
         eye_size: int,
+        q_max: float | None = None,
     ) -> EyePair:
-        """color: (3, H, W), invd: (h, w) focal-normalized inverse depth."""
+        """color: (3, H, W), invd: (h, w) focal-normalized inverse depth.
+        q_max: largest apparent inverse distance (1/m) to give the stereo model room for. It should be constant for a
+        video, so the model and its input scale are too. Default: the hard limit of the mapping."""
         color = color.float()
         H, W = color.shape[-2:]
         surround = self.options.surround
@@ -138,24 +166,30 @@ class FrameRenderer:
         )
         ipd = self.options.settings.ipd
         p = invd.float() / src_focal
+        q_max = mapping.q_limit if q_max is None else min(q_max, mapping.q_limit)
         if surround is None:
             q = mapping(p)
-            q_max = mapping.q_limit
         else:
             # The surround maps depth along viewing rays, so the window does the same to match it at the seam:
             # real ray distance (source geometry) -> apparent ray distance -> apparent z (display geometry)
             h, w = p.shape
             cos_display = ray_cosine(w, h, geom.focal * w / W, p.device)
             q = mapping(p * ray_cosine(w, h, src_focal * w, p.device)) / cos_display
-            q_max = mapping.q_limit / float(cos_display.min())
+            q_max = q_max / float(cos_display.min())
         delta = disparity_pixels(q, geom.focal, ipd)
-        # The hard limit of the mapping is constant for a video, so the model and its input scale are too
         max_shift = disparity_pixels(torch.tensor(q_max), geom.focal, ipd).item()
+        limit_shift = self.options.max_divergence * 0.5 * 0.01 * max(H, W)
+        self.depth_limit.frames += 1
+        if max_shift > limit_shift:
+            max_shift = limit_shift
+            self.depth_limit.distance = disparity_pixels(torch.tensor(1.0), geom.focal, ipd).item() / limit_shift
+            if float((delta > limit_shift).float().mean()) > DEPTH_LIMIT_REPORT_FRACTION:
+                self.depth_limit.limited_frames += 1
         divergence = mlbw_divergence(max_shift, H, W)
         depth = (delta / max_shift).clamp(0, 1)
         if edge_dilation_is_enabled(self.options.edge_dilation):
             depth = dilate_edge(depth[None, None], self.options.edge_dilation)[0, 0]
-            delta = depth * max_shift
+        delta = depth * max_shift
 
         left, sg = render_eye(color, self.warper.fields(depth, divergence, -1.0), geom)
         right, _ = render_eye(color, self.warper.fields(depth, divergence, 1.0), geom)
@@ -273,7 +307,10 @@ def convert_image(
             cache_name=cache_name,
             external=options.surround_panorama,
         )
-    pair = renderer.render(x, invd, mapping, stats.focal, fov, eye_size)
+    q_max = float(mapping(torch.tensor([stats.near / stats.focal]))[0]) / options.settings.hard_limit_ratio
+    limited_frames = renderer.depth_limit.limited_frames
+    pair = renderer.render(x, invd, mapping, stats.focal, fov, eye_size, q_max=q_max)
+    depth_limited = renderer.depth_limit.limited_frames > limited_frames
     inpainter = renderer.create_inpainter(video=False)
     if inpainter is not None:
         pair = inpainter.push(pair)[0]
@@ -285,6 +322,7 @@ def convert_image(
         "subject_distance": stats.focal / stats.subject,
         "nearest_distance": stats.focal / max(stats.near, 1e-6),
         "baseline_scale": mapping.scale,
+        "depth_limited": float(depth_limited),
     }
 
 
@@ -302,6 +340,9 @@ def process_image(
     )
     os.makedirs(path.dirname(path.abspath(output_path)), exist_ok=True)
     TF.to_pil_image(out.cpu()).save(output_path)
+    if info["depth_limited"]:
+        report = DepthLimitReport(frames=1, limited_frames=1, distance=renderer.depth_limit.distance)
+        print(report.message(input_path), file=sys.stderr)
     return info
 
 
@@ -386,6 +427,16 @@ class VideoPlan:
             settings=settings,
         )
         return mapping, samples.focal
+
+    def content_q_max(self, settings: StereoSettings) -> float:
+        """Largest apparent inverse distance (1/m) of the nearest content over the video, plus the same headroom the
+        hard limit has over the comfort limit."""
+        q_max = 0.0
+        for shot, samples in self.shots.items():
+            for index, near in zip(samples.index, samples.near):
+                mapping, focal = self.frame_mapping(index, shot, settings)
+                q_max = max(q_max, float(mapping(torch.tensor([near / focal]))[0]))
+        return q_max / settings.hard_limit_ratio
 
 
 def weighted_median(values: list[float], weights: list[float]) -> float:
@@ -614,6 +665,7 @@ class RenderCallback:
         self.estimator = estimator
         self.renderer = renderer
         self.plan = plan
+        self.q_max = plan.content_q_max(options.settings)
         self.surrounds = surrounds
         self.segment_pts = segment_pts
         self.options = options
@@ -641,7 +693,9 @@ class RenderCallback:
                 surround.reset()
             self.render_shot = shot
             mapping, focal = self.plan.frame_mapping(index, shot, self.options.settings)
-            pair = self.renderer.render(color, invd, mapping, focal, self.plan.display_fov, self.eye_size)
+            pair = self.renderer.render(
+                color, invd, mapping, focal, self.plan.display_fov, self.eye_size, q_max=self.q_max
+            )
             pair.shot = shot
             if surround is not None and self.options.surround is not None:
                 pair.surround_shift, pair.surround_gain = surround.update(color, self.options.surround)
@@ -762,8 +816,12 @@ def process_video(
         return {}
     if callback.queue:
         print(f"{input_path}: {len(callback.queue)} frames were not rendered", file=sys.stderr)
+    message = renderer.depth_limit.message(input_path)
+    if message:
+        print(message, file=sys.stderr)
     return {
         "display_fov": plan.display_fov,
         "shots": float(len(plan.shots)),
         "eye_size": float(eye_size),
+        "depth_limited_frames": float(renderer.depth_limit.limited_frames),
     }
