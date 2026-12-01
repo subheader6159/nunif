@@ -311,6 +311,9 @@ class M2SVidInpainter:
     """EyeInpainter model interface: infer(x, mask, reference) with right-eye orientation inputs."""
 
     needs_reference = True
+    # Frames per inpainting sequence (EyeInpainter); M2SVid was trained with up to 25. Shorter sequences are fine
+    seq_len = 25
+    variable_length = True
 
     def __init__(self, model: M2SVidModel, tile_size: int, overlap: int):
         self.model = model

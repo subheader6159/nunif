@@ -18,7 +18,7 @@ from nunif.models import load_model
 from ..inpaint_utils import load_image_inpaint_model, load_video_inpaint_model
 from .render import EyePair, HoleSettings
 
-# Sequence length of the video inpainting models
+# Sequence length of the video inpainting models, unless the model has seq_len (never shorter than this)
 VIDEO_SEQ = 12
 
 # Rowan3D's model is only distributed inside the installer zip of its GitHub release
@@ -87,6 +87,8 @@ INPAINT_MODELS: dict[str, Callable[[bool, int], Any]] = {
 DEFAULT_INPAINT_MODEL = "iw3_light"
 # Models that need EyePair.center
 REFERENCE_MODELS = frozenset({"m2svid", "m2svid_no_full_attention"})
+# Default inpainting resolution limit (pixels per eye) of models that are too slow at full resolution
+DEFAULT_MAX_PIXELS = {"m2svid": 512 * 512, "m2svid_no_full_attention": 512 * 512}
 
 
 def load_inpaint_model(name: str, video: bool, device_id: int) -> Any:
@@ -107,8 +109,8 @@ def prepare_mask(hole: torch.Tensor, settings: HoleSettings) -> torch.Tensor:
 class EyeInpainter:
     """Fills the disoccluded regions of rendered eye crops with an inpainting model (see INPAINT_MODELS).
 
-    In video mode, frames are inpainted in sequences of VIDEO_SEQ frames that overlap by `overlap` frames
-    on both sides, so output is delayed. Call flush() at scene cuts and at the end.
+    In video mode, frames are inpainted in sequences of VIDEO_SEQ frames (or the model's seq_len) that overlap by
+    `overlap` frames on both sides, so output is delayed. Call flush() at scene cuts and at the end.
 
     max_pixels: eye crops with more pixels are inpainted at reduced resolution, to limit GPU memory
     blend_size: blend width (output pixels) when compositing a reduced resolution result. odd number
@@ -134,7 +136,7 @@ class EyeInpainter:
         self.model = load_inpaint_model(model, video, device_id)
         self.needs_reference = bool(getattr(self.model, "needs_reference", False))
         if video:
-            self.seq, self.context = VIDEO_SEQ, overlap
+            self.seq, self.context = int(getattr(self.model, "seq_len", VIDEO_SEQ)), overlap
         else:
             self.seq, self.context = 1, 0
         self.device = device
@@ -245,7 +247,9 @@ class EyeInpainter:
         if count <= self.done:
             self.queue = []
             return []
-        frames = self.queue + [self.queue[-1]] * (self.seq - count)
+        frames = self.queue
+        if not getattr(self.model, "variable_length", False):
+            frames = frames + [frames[-1]] * (self.seq - count)
         out = self._inpaint(frames)[self.done : count]
         self.queue = []
         return out

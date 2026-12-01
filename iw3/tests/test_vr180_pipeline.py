@@ -224,6 +224,52 @@ def test_vr180_inpaint_models(model: str, video: bool) -> None:
             assert float(diff[:, 75:85].mean()) > 0.01
 
 
+def test_vr180_inpaint_model_sequence(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A model with its own sequence length that takes shorter sequences gets no padding at the end
+    import iw3.vr180.inpaint as inpaint
+
+    lengths = []
+
+    class FakeModel:
+        needs_reference = True
+        seq_len = 25
+        variable_length = True
+
+        def infer(self, x: torch.Tensor, mask: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
+            assert reference.shape == x.shape
+            lengths.append(x.shape[0])
+            return x
+
+    monkeypatch.setitem(inpaint.INPAINT_MODELS, "fake", lambda video, device_id: FakeModel())
+    geom = RenderGeometry(src_h=64, src_w=64, fov_deg=60.0, eye_size=128, supersample=1, edge_feather=0.0)
+    sg = get_sample_grid(geom, torch.device("cpu"))
+    color = make_plane_texture(32, 48)
+    hole = torch.zeros((1, 32, 48))
+    frame = EyePair(left=color, right=color, sg=sg, left_hole=hole, right_hole=hole, center=color)
+    inpainter = EyeInpainter(torch.device("cpu"), video=True, holes=HoleSettings(), model="fake")
+    out = []
+    for _ in range(30):
+        out += inpainter.push(frame)
+    out += inpainter.flush()
+    assert len(out) == 30
+    # 3 context frames + 22 frames (19 returned), then 6 kept + 8 frames at the end (11 returned); both eyes
+    assert lengths == [25, 25, 14, 14]
+
+
+def test_vr180_inpaint_max_pixels_default() -> None:
+    from iw3.vr180.cli import build_options, create_parser
+
+    def max_pixels(*argv: str) -> int | None:
+        args = create_parser().parse_args(["-i", "in.mp4", "-o", "out", *argv])
+        return build_options(args)[0].inpaint_max_pixels
+
+    assert max_pixels() is None
+    assert max_pixels("--inpaint-model", "m2svid") == 512 * 512
+    assert max_pixels("--inpaint-model", "m2svid_no_full_attention", "--low-vram") == 512 * 512
+    assert max_pixels("--low-vram") == 1280 * 800
+    assert max_pixels("--inpaint-model", "m2svid", "--inpaint-max-pixels", "1000000") == 1000000
+
+
 def test_vr180_m2svid_tiles() -> None:
     from iw3.vr180.m2svid import M2SVidInpainter
 

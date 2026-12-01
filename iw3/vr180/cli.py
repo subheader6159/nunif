@@ -9,7 +9,7 @@ from nunif.utils.video import VIDEO_EXTENSIONS, pyav_init_cuda_primary_context
 
 from .. import models  # noqa: F401
 from ..depth_models.depth_pro2_model import DepthPro2Model
-from .inpaint import INPAINT_MODELS
+from .inpaint import DEFAULT_MAX_PIXELS, INPAINT_MODELS
 from .render import STEREO_MODELS
 from .stereo import StereoSettings
 
@@ -20,6 +20,14 @@ if TYPE_CHECKING:
     from .pipeline import RenderOptions
 
 LOW_VRAM_INPAINT_MAX_PIXELS = 1280 * 800
+
+
+def inpaint_max_pixels(args: argparse.Namespace) -> int | None:
+    """--inpaint-max-pixels, or the smallest of the model's default and the --low-vram limit."""
+    if args.inpaint_max_pixels is not None:
+        return int(args.inpaint_max_pixels)
+    limits = [DEFAULT_MAX_PIXELS.get(args.inpaint_model), LOW_VRAM_INPAINT_MAX_PIXELS if args.low_vram else None]
+    return min((v for v in limits if v is not None), default=None)
 
 
 def odd_int(value: str) -> int:
@@ -368,7 +376,8 @@ def create_parser() -> argparse.ArgumentParser:
         "--inpaint-max-pixels",
         type=int,
         help=(
-            "inpaint at reduced resolution when an eye's picture has more pixels than this. inpainted areas get softer"
+            "inpaint at reduced resolution when an eye's picture has more pixels than this. inpainted areas get "
+            "softer. default: no limit (m2svid: 512x512)"
         ),
     )
     g.add_argument(
@@ -476,11 +485,7 @@ def build_options(args: argparse.Namespace) -> tuple["RenderOptions", "AnalysisS
         no_bframes=args.no_bframes or args.low_vram,
         nvenc_zero_delay=args.nvenc_zero_delay or args.low_vram,
         inpaint_offload=args.inpaint_offload or args.low_vram,
-        inpaint_max_pixels=(
-            args.inpaint_max_pixels
-            if args.inpaint_max_pixels is not None or not args.low_vram
-            else LOW_VRAM_INPAINT_MAX_PIXELS
-        ),
+        inpaint_max_pixels=inpaint_max_pixels(args),
         autocrop=not args.no_autocrop,
         scene_detect=not args.no_scene_detect,
         scene_cache=not args.disable_scene_cache,
