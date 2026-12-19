@@ -193,6 +193,13 @@ def create_parser() -> argparse.ArgumentParser:
         "of the subject (MatAnyone 2)",
     )
     g.add_argument(
+        "--background-plate",
+        action="store_true",
+        help="fill the background uncovered beside the subject from one picture of the shot's background (what the "
+        "video shows of it, the rest filled once by LaMa) instead of inpainting it anew in every frame. "
+        "for video from a static camera",
+    )
+    g.add_argument(
         "--inpaint-model",
         type=str,
         default=R.inpaint_model,
@@ -491,6 +498,7 @@ def build_options(args: argparse.Namespace) -> tuple["RenderOptions", "AnalysisS
         inpaint=not args.no_inpaint,
         inpaint_model=args.inpaint_model,
         soft_edges=args.soft_edges,
+        background_plate=args.background_plate,
         stabilize_depth=not args.no_stabilize_depth,
         holes=HoleSettings(
             span=args.hole_span,

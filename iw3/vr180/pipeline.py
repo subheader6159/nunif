@@ -24,6 +24,18 @@ from .depth import DepthEstimator, FrameStats, hfov_from_focal
 from .inpaint import DEFAULT_INPAINT_MODEL, REFERENCE_MODELS, EyeInpainter
 from .layers import MatteLayerSettings, composite, forward_warp, matte_layer
 from .matting import SubjectMatting, subject_mask
+from .plate import (
+    BackgroundPlate,
+    LayerView,
+    PlateFill,
+    PlateSamples,
+    PlateSettings,
+    SeenBackground,
+    build_plate,
+    layer_view,
+    load_lama,
+    seen_background,
+)
 from .render import (
     EyePair,
     HoleSettings,
@@ -53,6 +65,8 @@ from .surround import (
 OUTPUT_SUFFIX = "_180_LR"
 # Frames with at least this fraction of flattened pixels are counted in DepthLimitReport
 DEPTH_LIMIT_REPORT_FRACTION = 0.001
+# The rendered background plate is used again while its layers have moved less than this (source pixels)
+PLATE_VIEW_TOLERANCE = 0.05
 
 
 @dataclass
@@ -79,6 +93,10 @@ class RenderOptions:
     soft_edges: bool = False
     # Smooth the depth over time along the picture's motion (optical flow), against shimmering edges in video
     stabilize_depth: bool = True
+    # Video from a static camera: build the background behind the moving foreground once per shot and fill
+    # disocclusions from it; the inpainting model only fills what the plate does not have (see plate.py)
+    background_plate: bool = False
+    plate: PlateSettings = field(default_factory=PlateSettings)
     holes: HoleSettings = field(default_factory=HoleSettings)
     inpaint_overlap_frames: int = 3
     inpaint_blend_size: int = 7
@@ -148,6 +166,11 @@ class FrameRenderer:
         self.depth_limit = DepthLimitReport()
         self.matting: SubjectMatting | None = None
         self.stabilizer: DepthStabilizer | None = None
+        self.views: tuple[BackgroundPlate, Any, list[LayerView], list[LayerView]] | None = None
+        self.plate_fill = (
+            PlateFill(-1.0, options.holes, options.plate),
+            PlateFill(1.0, options.holes, options.plate),
+        )
         if options.stabilize_depth:
             with TorchHubDir(HUB_MODEL_DIR):
                 self.stabilizer = DepthStabilizer(device)
@@ -166,11 +189,13 @@ class FrameRenderer:
         eye_size: int,
         q_max: float | None = None,
         new_shot: bool = True,
+        plate: BackgroundPlate | None = None,
     ) -> EyePair:
         """color: (3, H, W), invd: (h, w) focal-normalized inverse depth.
         q_max: largest apparent inverse distance (1/m) to give the stereo model room for. It should be constant for a
         video, so the model and its input scale are too. Default: the hard limit of the mapping.
-        new_shot: the frame starts a shot (the subject matte is started over); frames are passed in order"""
+        new_shot: the frame starts a shot (the subject matte is started over); frames are passed in order
+        plate: background plate of the shot; disocclusions are filled from it before inpainting"""
         color = color.float()
         H, W = color.shape[-2:]
         surround = self.options.surround
@@ -189,16 +214,21 @@ class FrameRenderer:
             invd = self.stabilizer(color, invd)
         p = invd.float() / src_focal
         q_max = mapping.q_limit if q_max is None else min(q_max, mapping.q_limit)
-        if surround is None:
-            q = mapping(p)
-        else:
+        h, w = p.shape
+        cos_display = ray_cosine(w, h, geom.focal * w / W, p.device) if surround is not None else None
+        if cos_display is not None:
+            q_max = q_max / float(cos_display.min())
+
+        def shift(p: torch.Tensor) -> torch.Tensor:
+            """Per-eye shift in source pixels of scene inverse depth p (h, w)."""
+            if cos_display is None:
+                return disparity_pixels(mapping(p), geom.focal, ipd)
             # The surround maps depth along viewing rays, so the window does the same to match it at the seam:
             # real ray distance (source geometry) -> apparent ray distance -> apparent z (display geometry)
-            h, w = p.shape
-            cos_display = ray_cosine(w, h, geom.focal * w / W, p.device)
             q = mapping(p * ray_cosine(w, h, src_focal * w, p.device)) / cos_display
-            q_max = q_max / float(cos_display.min())
-        delta = disparity_pixels(q, geom.focal, ipd)
+            return disparity_pixels(q, geom.focal, ipd)
+
+        delta = shift(p)
         max_shift = disparity_pixels(torch.tensor(q_max), geom.focal, ipd).item()
         limit_shift = self.options.max_divergence * 0.5 * 0.01 * max(H, W)
         self.depth_limit.frames += 1
@@ -232,11 +262,57 @@ class FrameRenderer:
                 pair.left_fg = pair.right_fg = None
         if self.options.inpaint:
             delta_depth = delta * (delta.shape[-1] / W)
-            pair.left_hole = render_mask(hole_mask(delta_depth, -1.0, self.options.holes), geom)
-            pair.right_hole = render_mask(hole_mask(delta_depth, 1.0, self.options.holes), geom)
+            hole_left = hole_mask(delta_depth, -1.0, self.options.holes)
+            hole_right = hole_mask(delta_depth, 1.0, self.options.holes)
+            pair.left_hole = render_mask(hole_left, geom)
+            pair.right_hole = render_mask(hole_right, geom)
+            if plate is not None:
+                deltas = []
+                for layer in plate.layers:
+                    layer_invd = layer.invd.float()
+                    if layer_invd.shape != p.shape:
+                        size = tuple(p.shape)
+                        layer_invd = torch.nn.functional.interpolate(layer_invd[None, None], size=size, mode="bilinear")
+                        layer_invd = layer_invd[0, 0]
+                    deltas.append((shift(layer_invd / src_focal) / max_shift).clamp(0, 1) * max_shift)
+                views_left, views_right = self.plate_views(plate, deltas, max_shift, divergence, geom)
+                fill_left, fill_right = self.plate_fill
+                if new_shot:
+                    fill_left.reset()
+                    fill_right.reset()
+                pair.left, pair.left_hole = fill_left(
+                    pair.left, color, hole_left, pair.left_hole, delta, fields_left, views_left, geom
+                )
+                pair.right, pair.right_hole = fill_right(
+                    pair.right, color, hole_right, pair.right_hole, delta, fields_right, views_right, geom
+                )
             if self.options.inpaint_model in REFERENCE_MODELS:
                 pair.center, _ = render_eye(color, shift_fields(torch.zeros_like(delta), 1.0, W), geom)
         return pair
+
+    def plate_views(
+        self,
+        plate: BackgroundPlate,
+        deltas: list[torch.Tensor],
+        max_shift: float,
+        divergence: float,
+        geom: RenderGeometry,
+    ) -> tuple[list[LayerView], list[LayerView]]:
+        """The plate's layers as the eyes show them. deltas: per-eye shift (h, w) of each layer in source pixels.
+        The views of the last frame are used again while the layers have not moved."""
+        key = (max_shift, divergence, geom)
+        if self.views is not None and self.views[0] is plate and self.views[1] == key:
+            left, right = self.views[2], self.views[3]
+            if all(float((d - v.delta).abs().max()) <= PLATE_VIEW_TOLERANCE for d, v in zip(deltas, left)):
+                return left, right
+        left, right = [], []
+        holes = self.options.holes
+        for layer, delta in zip(plate.layers, deltas):
+            depth = delta / max_shift
+            left.append(layer_view(layer, delta, self.warper.fields(depth, divergence, -1.0), -1.0, geom, holes))
+            right.append(layer_view(layer, delta, self.warper.fields(depth, divergence, 1.0), 1.0, geom, holes))
+        self.views = (plate, key, left, right)
+        return left, right
 
     def create_inpainter(self, video: bool) -> EyeInpainter | None:
         if not self.options.inpaint:
@@ -607,27 +683,48 @@ def analyze_video(
     stop_event: threading.Event | None = None,
     tqdm_fn: Any = None,
     plate_frames: dict[int, list[torch.Tensor]] | None = None,
+    backgrounds: dict[int, SeenBackground] | None = None,
 ) -> tuple[list[FrameStats], int]:
-    """plate_frames: when given, filled with downscaled copies of the sampled frames of each shot."""
+    """plate_frames: when given, filled with downscaled copies of the sampled frames of each shot.
+    backgrounds: when given, filled with what each shot shows of its background, for the background plates."""
     interval = max(int(round(fps / options.analysis_fps)), 1)
+    plate_interval = max(int(round(fps / options.plate.fps)), 1)
     stats: list[FrameStats] = []
     index = 0
     shot = 0
     shot_start = True
     last_sample = -interval
+    samples: PlateSamples | None = None
+
+    def finish_shot() -> None:
+        nonlocal samples
+        if backgrounds is not None and samples is not None and samples.colors:
+            seen = seen_background(samples, estimator.device, options.plate)
+            if seen is not None:
+                backgrounds[shot] = seen
+        samples = None
 
     def callback(frame: Any) -> None:
-        nonlocal index, shot, shot_start, last_sample
+        nonlocal index, shot, shot_start, last_sample, samples
         if frame is None:
             return
-        if shot_start or index - last_sample >= interval:
+        take_stats = shot_start or index - last_sample >= interval
+        if backgrounds is not None and samples is None:
+            samples = PlateSamples(plate_interval, options.plate)
+        take_plate = samples is not None and samples.wants(index)
+        if take_stats or take_plate:
             x = VU.to_tensor(frame, device=estimator.device)[:3].float()
-            stats.append(estimator.analyze(x, index=index, shot=shot))
-            if plate_frames is not None and options.surround is not None:
-                plate_frames.setdefault(shot, []).append(plate_frame(x, options.surround))
-            last_sample = index
+            invd = estimator.infer_image(x) if take_plate else None
+            if samples is not None and invd is not None:
+                samples.add(index, x, invd)
+            if take_stats:
+                stats.append(estimator.analyze(x, index=index, shot=shot, invd=invd))
+                if plate_frames is not None and options.surround is not None:
+                    plate_frames.setdefault(shot, []).append(plate_frame(x, options.surround))
+                last_sample = index
         shot_start = False
         if frame.pts in segment_pts:
+            finish_shot()
             shot += 1
             shot_start = True
         index += 1
@@ -644,7 +741,37 @@ def analyze_video(
         stop_event=stop_event,
         tqdm_fn=tqdm_fn,
     )
+    finish_shot()
     return stats, index
+
+
+class ShotPlates:
+    """The background plate of the shot that is being rendered. It is built when the shot starts."""
+
+    def __init__(
+        self, backgrounds: dict[int, SeenBackground], plan: VideoPlan, settings: PlateSettings, device: torch.device
+    ):
+        self.backgrounds = backgrounds
+        self.plan = plan
+        self.settings = settings
+        self.device = device
+        with TorchHubDir(HUB_MODEL_DIR):
+            self.lama = load_lama(device)
+        self.shot: int | None = None
+        self.plate: BackgroundPlate | None = None
+        self.count = 0
+
+    def get(self, shot: int) -> BackgroundPlate | None:
+        if shot != self.shot:
+            self.shot, self.plate = shot, None
+            seen = self.backgrounds.get(shot)
+            if seen is not None and shot in self.plan.shots:
+                log_subject = sorted(self.plan.shots[shot].log_subject)
+                subject = math.exp(log_subject[len(log_subject) // 2])
+                with torch.inference_mode():
+                    self.plate = build_plate(seen, subject, self.device, self.settings, self.lama)
+                self.count += self.plate is not None
+        return self.plate
 
 
 def make_codec_options(codec: str, options: RenderOptions, device: torch.device) -> dict[str, str]:
@@ -697,7 +824,9 @@ class RenderCallback:
         options: RenderOptions,
         eye_size: int,
         surrounds: dict[int, Surround] | None = None,
+        plates: ShotPlates | None = None,
     ):
+        self.plates = plates
         self.estimator = estimator
         self.renderer = renderer
         self.plan = plan
@@ -731,7 +860,15 @@ class RenderCallback:
             self.render_shot = shot
             mapping, focal = self.plan.frame_mapping(index, shot, self.options.settings)
             pair = self.renderer.render(
-                color, invd, mapping, focal, self.plan.display_fov, self.eye_size, q_max=self.q_max, new_shot=new_shot
+                color,
+                invd,
+                mapping,
+                focal,
+                self.plan.display_fov,
+                self.eye_size,
+                q_max=self.q_max,
+                new_shot=new_shot,
+                plate=self.plates.get(shot) if self.plates is not None else None,
             )
             pair.shot = shot
             if surround is not None and self.options.surround is not None:
@@ -787,14 +924,16 @@ def process_video(
     if stopped():
         return {}
     plate_frames: dict[int, list[torch.Tensor]] | None = {} if options.surround is not None else None
+    backgrounds: dict[int, SeenBackground] | None = {} if options.background_plate and options.inpaint else None
     stats, frame_count = analyze_video(
-        input_path, estimator, segment_pts, vf, options, fps, stop_event, tqdm_fn, plate_frames
+        input_path, estimator, segment_pts, vf, options, fps, stop_event, tqdm_fn, plate_frames, backgrounds
     )
     if stopped():
         return {}
     if not stats:
         raise RuntimeError(f"{input_path}: no frames decoded")
     plan = build_plan(stats, frame_count, fps, options)
+    plates = ShotPlates(backgrounds, plan, options.plate, estimator.device) if backgrounds else None
     surrounds = None
     if options.surround is not None and plate_frames:
         settings = surround_settings(options.surround, output_path)
@@ -835,7 +974,7 @@ def process_video(
         )
 
     os.makedirs(path.dirname(path.abspath(output_path)), exist_ok=True)
-    callback = RenderCallback(estimator, renderer, plan, segment_pts, options, eye_size, surrounds)
+    callback = RenderCallback(estimator, renderer, plan, segment_pts, options, eye_size, surrounds, plates)
     VU.process_video(
         input_path,
         output_path,
@@ -861,4 +1000,5 @@ def process_video(
         "shots": float(len(plan.shots)),
         "eye_size": float(eye_size),
         "depth_limited_frames": float(renderer.depth_limit.limited_frames),
+        "background_plates": float(plates.count) if plates is not None else 0.0,
     }

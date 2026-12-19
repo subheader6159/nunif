@@ -68,8 +68,9 @@ def test_vr180_pipeline_image(vr180_pipeline_setup: VR180PipelineSetup) -> None:
         assert im.size == (EYE_SIZE * 2, EYE_SIZE)
 
 
-def test_vr180_pipeline_video(vr180_pipeline_setup: VR180PipelineSetup) -> None:
-    run([*vr180_pipeline_setup.cli, "-i", vr180_pipeline_setup.video, "--end-time", "1"])
+@pytest.mark.parametrize("extra", [[], ["--background-plate"]])
+def test_vr180_pipeline_video(vr180_pipeline_setup: VR180PipelineSetup, extra: list[str]) -> None:
+    run([*vr180_pipeline_setup.cli, "-i", vr180_pipeline_setup.video, "--end-time", "1", *extra])
     output = os.path.join(vr180_pipeline_setup.output_dir, "sd_180_LR.mp4")
     with av.open(output) as container:
         stream = container.streams.video[0]
@@ -257,6 +258,7 @@ def test_vr180_inpaint_model_sequence(monkeypatch: pytest.MonkeyPatch) -> None:
     sg = get_sample_grid(geom, torch.device("cpu"))
     color = make_plane_texture(32, 48)
     hole = torch.zeros((1, 32, 48))
+    hole[:, 8:24, 20:28] = 1.0
     frame = EyePair(left=color, right=color, sg=sg, left_hole=hole, right_hole=hole, center=color)
     inpainter = EyeInpainter(torch.device("cpu"), video=True, holes=HoleSettings(), model="fake")
     out = []
@@ -432,3 +434,183 @@ def test_vr180_surround_canvas_and_panorama_front() -> None:
     pano360 = torch.zeros((3, 256, 512))
     pano360[:, :, 128:384] = front
     assert float((panorama_front(pano360, 256) - front).abs().mean()) < 0.01
+
+
+def make_smooth_texture(H: int, W: int, device: torch.device | str = "cpu") -> torch.Tensor:
+    g = torch.Generator().manual_seed(1)
+    color = F.interpolate(torch.rand((1, 3, H // 64 + 2, W // 64 + 2), generator=g), size=(H, W), mode="bicubic")[0]
+    return (0.25 + 0.5 * color).clamp(0, 1).to(device)
+
+
+def zero_fill_model(image: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    # Stand-in for LaMa: lama_fill then continues the surroundings smoothly into the hole
+    return torch.zeros_like(image)
+
+
+def test_vr180_plate_samples() -> None:
+    from iw3.vr180.plate import PlateSamples, PlateSettings
+
+    samples = PlateSamples(6, PlateSettings(max_frames=4, size=32))
+    taken = []
+    for index in range(100):
+        if samples.wants(index):
+            samples.add(index, torch.rand((3, 48, 64)), torch.rand((12, 16)))
+            taken.append(index)
+    assert taken[:3] == [0, 6, 12]
+    # Full at 2 * max_frames: every other sample is dropped and the interval doubles
+    assert samples.interval > 6 and len(samples.colors) < 8 and len(samples.colors) == len(samples.depths)
+    assert samples.colors[0].shape == (3, 24, 32) and samples.colors[0].dtype == torch.uint8
+    assert samples.source_size == (48, 64)
+
+
+def test_vr180_background_plate() -> None:
+    from iw3.vr180.plate import PlateSamples, PlateSettings, build_plate, seen_background
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    settings = PlateSettings()
+    H = W = 256
+    ramp = torch.linspace(0, 0.1, W).expand(H, W)
+    background = torch.stack([0.2 + ramp, 0.4 + ramp, 0.6 - ramp])
+    subject, far = 2.0, 0.5
+    samples = PlateSamples(1, settings)
+    for i in range(16):
+        x = background.clone()
+        invd = torch.full((64, 64), far)
+        # A block that stays, and a bar that crosses the picture
+        x[:, 96:160, 96:160] = torch.tensor([0.8, 0.0, 0.0]).view(3, 1, 1)
+        invd[24:40, 24:40] = subject
+        c = 14 * i // 4 * 4
+        x[:, :, c : c + 40] = torch.tensor([0.0, 0.8, 0.0]).view(3, 1, 1)
+        invd[:, c // 4 : c // 4 + 10] = subject
+        samples.add(i, x.to(device), invd.to(device))
+    seen = seen_background(samples, device, settings)
+    assert seen is not None and seen.source_size == (H, W)
+    plate = build_plate(seen, subject, device, settings, zero_fill_model)
+    assert plate is not None and len(plate.layers) == 2
+    first, cleared = plate.layers
+    assert first.color.shape == (3, H, W) and cleared.color.shape == (3, H, W)
+    block = torch.zeros((64, 64), dtype=torch.bool)
+    block[22:42, 22:42] = True
+    block_p = F.interpolate(block.float()[None, None], size=(H, W), mode="nearest")[0, 0] > 0.5
+    # The seen layer has the background where the bar passed, and the block
+    diff = (first.color.float().cpu() - background).abs().amax(dim=0)
+    assert float(diff[~block_p].max()) < 0.02
+    assert float((first.invd.cpu()[~block] - far).abs().max()) < 1e-3
+    assert float(first.valid.cpu()[~block].min()) == 1.0
+    assert float((first.invd.cpu()[26:38, 26:38] - subject).abs().max()) < 1e-3
+    assert float(first.color.float().cpu()[0, 104:152, 104:152].min()) > 0.7
+    # The cleared layer has the background behind the block: color and depth continued from around it
+    diff = (cleared.color.float().cpu() - background).abs().amax(dim=0)
+    assert float(diff[~block_p].max()) < 0.02
+    assert float(diff.max()) < 0.1
+    assert float((cleared.invd.cpu() - far).abs().max()) < 1e-2
+    assert float(cleared.valid.cpu().min()) == 1.0
+
+    # No background behind the subject: no plate
+    samples = PlateSamples(1, settings)
+    for i in range(16):
+        samples.add(i, background.to(device), torch.full((64, 64), subject, device=device))
+    seen = seen_background(samples, device, settings)
+    assert seen is not None and build_plate(seen, subject, device, settings, zero_fill_model) is None
+
+
+def test_vr180_plate_hole_side() -> None:
+    from iw3.vr180.plate import background_side, lighting_gain, side_error
+
+    inf = float("inf")
+    value = torch.arange(12, dtype=torch.float32).expand(2, 12).clone()
+    hole = torch.zeros((2, 12), dtype=torch.bool)
+    hole[:, 5:8] = True
+    # Left eye: the background is left of the hole. Smallest of the 3 pixels before it
+    left = background_side(value, hole, -1.0)
+    assert left[0, 5:8].tolist() == [2.0, 2.0, 2.0]
+    # Right eye: right of the hole
+    right = background_side(value, hole, 1.0)
+    assert right[0, 5:8].tolist() == [8.0, 8.0, 8.0]
+    # A hole at the side of the picture has no background side
+    hole[:] = False
+    hole[:, :3] = True
+    assert background_side(value, hole, -1.0)[0, :3].tolist() == [inf, inf, inf]
+
+    frame = torch.linspace(0.2, 0.6, 24).expand(3, 2, 24).clone()
+    hole = torch.zeros((2, 24), dtype=torch.bool)
+    hole[:, 10:16] = True
+    # The plate has what the frame has beside the hole
+    error = side_error(frame, frame.clone(), hole, -1.0, reach=4, skip=2)
+    assert float(error[:, 10:16].max()) < 1e-6
+    # ... or something else
+    other = frame.clone()
+    other[:, :, :10] += 0.3
+    error = side_error(frame, other, hole, -1.0, reach=4, skip=2)
+    assert float((error[:, 10:16] - 0.3).abs().max()) < 1e-5
+    # The right eye looks at the other side
+    error = side_error(frame, other, hole, 1.0, reach=4, skip=2)
+    assert float(error[:, 10:16].max()) < 1e-6
+    hole[:, :10] = True
+    assert bool(side_error(frame, other, hole, -1.0, reach=4, skip=2)[:, :16].isinf().all())
+
+    # The frame is 15% brighter than the plate where both show the same; the factor is continued into the rest
+    plate = make_smooth_texture(64, 64)
+    weight = torch.ones((1, 64, 64))
+    weight[:, 20:40, 20:40] = 0
+    frame = plate * 1.15
+    frame[:, 20:40, 20:40] = 1.0
+    gain = lighting_gain(frame, plate, weight, 1.25)
+    assert float((gain - 1.15).abs().max()) < 0.02
+    assert float(lighting_gain(plate * 2, plate, weight, 1.25).max()) <= 1.25
+
+
+def test_vr180_plate_fill() -> None:
+    from iw3.vr180.pipeline import FrameRenderer, RenderOptions
+    from iw3.vr180.plate import BackgroundPlate, PlateLayer
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    options = RenderOptions(settings=StereoSettings(), inpaint=True, supersample=1, stabilize_depth=False)
+    H = W = 512
+    src_focal = (W / 2) / math.tan(math.radians(60.0) / 2)
+    mapping = ShotMapping(subject=1.0, gamma_subject=1.0, gamma_background=1.0, knee=0.5, scale=1.0, q_limit=10.0)
+    near, far = 0.6, 5.0
+    background = make_smooth_texture(H, W, device)
+    color = background.clone()
+    color[:, 128:384, 192:320] = torch.tensor([0.9, 0.1, 0.1], device=device).view(3, 1, 1)
+    invd = torch.full((128, 128), src_focal / far, device=device)
+    invd[32:96, 48:80] = src_focal / near
+    invd_far = torch.full((128, 128), src_focal / far, device=device)
+
+    def render(x: torch.Tensor, d: torch.Tensor, plate: BackgroundPlate | None) -> EyePair:
+        renderer = FrameRenderer(options, device)
+        return renderer.render(x, d, mapping, src_focal, 60.0, 512, q_max=1.25 / near, plate=plate)
+
+    def layer(x: torch.Tensor) -> BackgroundPlate:
+        return BackgroundPlate([PlateLayer(color=x, invd=invd_far.clone(), valid=torch.ones_like(invd_far))])
+
+    truth = render(background, invd_far, None)
+    plain = render(color, invd, None)
+    filled = render(color, invd, layer(background))
+    for side in ("left", "right"):
+        hole = getattr(plain, f"{side}_hole")
+        assert hole is not None and float(hole.mean()) > 0.005
+        mask = hole[0] > 0.5
+        # The holes are filled with the background, nothing is left to inpaint
+        left_over = getattr(filled, f"{side}_hole")
+        assert float(left_over[0][mask].mean()) < 0.05
+        error = (getattr(filled, side).float() - getattr(truth, side).float()).abs().amax(dim=0)
+        before = (getattr(plain, side).float() - getattr(truth, side).float()).abs().amax(dim=0)
+        assert float(error[mask].mean()) < 0.03 < float(before[mask].mean())
+        # ... and the rest of the picture is the frame's
+        away = F.max_pool2d(hole[None], 31, stride=1, padding=15)[0, 0] < 0.5
+        assert float((getattr(filled, side).float() - getattr(plain, side).float()).abs()[:, away].max()) < 1e-3
+
+    # The plate is used in another lighting, and takes on the frame's
+    dark = render(color, invd, layer(background * 0.87))
+    for side in ("left", "right"):
+        mask = getattr(plain, f"{side}_hole")[0] > 0.5
+        assert float(getattr(dark, f"{side}_hole")[0][mask].mean()) < 0.05
+        error = (getattr(dark, side).float() - getattr(truth, side).float()).abs().amax(dim=0)
+        assert float(error[mask].mean()) < 0.03
+
+    # A plate that does not have what the frame shows beside the holes is not used
+    other = render(color, invd, layer(1 - background))
+    for side in ("left", "right"):
+        assert torch.equal(getattr(other, f"{side}_hole"), getattr(plain, f"{side}_hole"))
+        assert torch.allclose(getattr(other, side).float(), getattr(plain, side).float(), atol=1e-4)

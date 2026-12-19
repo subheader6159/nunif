@@ -165,6 +165,9 @@ class EyeInpainter:
         """Returns half precision results."""
         x = torch.stack(eyes).to(self.device).half()
         hole = torch.stack(holes).to(self.device).float()
+        if float(hole.max()) <= self.holes.threshold:
+            # Nothing to inpaint (e.g. every hole was filled from the background plate)
+            return x
         ref = torch.stack(references).to(self.device).half() if references is not None else None
         if flip:
             # The models are trained for right-eye holes
