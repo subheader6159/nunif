@@ -323,11 +323,8 @@ def test_vr180_matte_layer() -> None:
     color = color * matte + background * (1 - matte)
     delta = torch.where(torch.arange(64) < 34, 8.0, 1.0).expand(32, 64)
     # The defaults are for full-size frames; this one is 256 px wide
-    layer, delta_fg, base = matte_layer(color, delta, matte, MatteLayerSettings(depth_radius=64))
-    assert layer.shape == (4, H, W) and delta_fg.shape == (H, W) and base.shape == (3, H, W)
-    # The base frame shows (nearly) background where the layer is, and the frame elsewhere
-    assert float((base[:, :, 128] - background[:, 0]).abs().max()) < 0.2
-    assert torch.equal(base[:, :, 40], color[:, :, 40]) and torch.equal(base[:, :, 200], color[:, :, 200])
+    layer, delta_fg = matte_layer(color, delta, matte, MatteLayerSettings(depth_radius=64))
+    assert layer.shape == (4, H, W) and delta_fg.shape == (H, W)
     # The layer covers the soft edge, not the inside of the subject or the background
     assert float(layer[3, :, 40].max()) == 0.0 and float(layer[3, :, 200].max()) == 0.0
     assert float(layer[3, :, 128].min()) > 0.3
