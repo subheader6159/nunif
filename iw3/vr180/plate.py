@@ -42,12 +42,8 @@ ERROR_SKIP = 2
 SETTLE_ROWS = 3
 # A layer counts as used in the last frame this many depth-map pixels around where it was (the foreground moves)
 USED_REACH = 4
-# Next to a hole the plate fills, the foreground's outline is looked for this many depth-map pixels into the
-# foreground (the depth map's edge is not the picture's), and the plate also replaces this many on the background side
-EDGE_BAND = 3
-EDGE_MARGIN = 2
-# Difference (0-1) between the foreground and the background behind it from which the colors tell the two apart
-EDGE_CONTRAST = 0.1
+# Depth-map pixels beside a hole on its background side that the plate also replaces: the streaks the warp leaves there
+PLATE_MARGIN = 6
 
 
 @dataclass(frozen=True)
@@ -559,43 +555,6 @@ def _toward(mask: torch.Tensor, background: int, foreground: int, sign: float) -
     return x.reshape(mask.shape)
 
 
-def foreground_matte(
-    eye: torch.Tensor,
-    behind: torch.Tensor,
-    sure: torch.Tensor,
-    band: torch.Tensor,
-    prior: torch.Tensor,
-    sign: float,
-    reach: int,
-) -> torch.Tensor:
-    """How much of each pixel of an eye is foreground, (1, he, we), next to the holes a plate layer fills.
-
-    The depth map puts the foreground's outline a pixel or two of its own off the picture's, and along a staircase.
-    Where the foreground differs from the background behind it, the colors tell where it ends.
-
-    eye: (3, he, we) the eye
-    behind: (3, he, we) the layer warped like the frame: what the eye shows where the frame shows the layer
-    sure: (1, he, we) 1 where the eye shows foreground for certain
-    band: (1, he, we) 0-1, where the outline may be. Elsewhere, and where the colors do not tell, `prior` is kept
-    prior: (1, he, we) the matte by the depth map
-    reach: pixels over which the foreground's color is taken from the pixels that are foreground for certain
-    """
-    k = 2 * reach + 1
-    diff = eye - behind
-    # The foreground's color nearby, of the pixels that stand out from the background most
-    weight = sure * diff.square().sum(dim=0, keepdim=True)
-    num = F.avg_pool2d((eye * weight)[None], k, stride=1, padding=reach)[0]
-    den = F.avg_pool2d(weight[None], k, stride=1, padding=reach)[0]
-    known = den > 1e-8
-    foreground = torch.where(known, num / den.clamp(min=1e-8), behind) - behind
-    strength = foreground.square().sum(dim=0, keepdim=True)
-    alpha = ((diff * foreground).sum(dim=0, keepdim=True) / strength.clamp(min=1e-6)).clamp(0, 1)
-    # Behind the first pixel of the foreground, all is foreground
-    alpha = _toward(alpha * band, 0, reach, sign)
-    confidence = strength / (strength + EDGE_CONTRAST**2)
-    return prior + band * confidence * (alpha - prior)
-
-
 def _settle(use: torch.Tensor, domain: torch.Tensor, rows: int = SETTLE_ROWS) -> torch.Tensor:
     """use, domain: (h, w) bool, use within domain. Gaps in `use` of up to 2 * rows rows are closed, then what is
     narrower than that is dropped. Where an edge of the picture crosses the side of a hole, the plate does not fit
@@ -615,13 +574,6 @@ def _settle(use: torch.Tensor, domain: torch.Tensor, rows: int = SETTLE_ROWS) ->
     return x > 0.5
 
 
-def _feather(mask: torch.Tensor, radius: int) -> torch.Tensor:
-    """mask: (1, h, w). Smooth its outline over about `radius` pixels to either side."""
-    k = 2 * radius + 1
-    m = F.avg_pool2d(mask[None], k, stride=1, padding=radius, count_include_pad=False)
-    return F.avg_pool2d(m, k, stride=1, padding=radius, count_include_pad=False)[0]
-
-
 @dataclass
 class LayerView:
     """A plate layer as one eye shows it."""
@@ -631,7 +583,6 @@ class LayerView:
     valid: torch.Tensor  # (h, w) bool, where the eye may use the layer
     color: torch.Tensor  # (3, h, w) the eye image at the size of the depth map
     eye: torch.Tensor  # (3, he, we) the eye's window
-    source: PlateLayer
 
 
 def layer_view(
@@ -649,7 +600,6 @@ def layer_view(
         valid=valid,
         color=apply_fields(layer.small((h, w)), fields),
         eye=eye,
-        source=layer,
     )
 
 
@@ -697,9 +647,6 @@ class PlateFill:
         remaining = hole_b
         filled = torch.zeros_like(hole_eye)
         eye = eye.float()
-        scale = max(round(hole_eye.shape[-1] / w), 1)
-        # Foreground for certain: nearer than the layer, and not at the edge of a hole
-        away = _dilate(hole_b.float(), EDGE_MARGIN) < 0.5
         for i, layer in enumerate(layers):
             # The layer fills a hole where it shows the surface of the hole's background side ...
             tolerance = settings.match_tolerance * side + settings.match_offset
@@ -727,27 +674,11 @@ class PlateFill:
             layer_eye = (layer.eye * gain_eye).clamp(0, 1)
             mask = _eye_mask(use, geom, sign, holes)
             filled = torch.maximum(filled, mask)
-            # The layer goes under the foreground: it shows in the hole, and up to the foreground's outline
-            used_f = use.float()
-            deep = used_f * (1 - _toward(1 - used_f, 1, 0, sign))
-            band = F.max_pool2d(_toward(used_f, 0, EDGE_BAND, sign)[None], (3, 1), stride=1, padding=(1, 0))[0]
-            band = render_mask(band * (1 - deep), geom)
-            # Rows of the depth map step sideways along a slanted outline: smoothed down the rows, the steps
-            # become a slope
-            prior = 1 - _toward(used_f, 2 * EDGE_BAND, 0, sign)
-            prior = F.avg_pool2d(prior[None, None], (5, 1), stride=1, padding=(2, 0), count_include_pad=False)[0, 0]
-            prior = render_mask(prior, geom)
-            sure = away & ((shown - layer.shown) > tolerance)
-            sure = (render_mask(sure.float(), geom) > 0.99).float()
-            warped = render_eye(layer.source.color.float(), fields, geom)[0] * gain_eye
-            diff = eye - warped
-            alpha = foreground_matte(eye, warped, sure, band, prior, sign, (EDGE_BAND + 1) * scale)
-            alpha = alpha * (1 - render_mask(deep, geom))
-            alpha = F.avg_pool2d(alpha[None], 3, stride=1, padding=1, count_include_pad=False)[0]
-            # A pixel of the outline is part foreground, part the background behind it in the frame: that part
-            # is exchanged for the layer. In the hole, what is hardly foreground is what the warp smeared there
-            smeared = (1 - prior) * (1 - (alpha / 0.25).clamp(0, 1))
-            composed = layer_eye + (1 - smeared) * diff - alpha * (layer_eye - warped)
-            zone = torch.maximum(_feather(mask, scale), (band > 0).float())
-            eye = torch.lerp(eye, composed.clamp(0, 1), zone)
+            # The layer shows in the hole and on its background side, and stops at the hole's foreground side: the
+            # foreground keeps its own outline. The rows of the depth map step sideways along a slanted outline:
+            # smoothed down the rows, the steps become a slope
+            cover = _toward(use.float(), PLATE_MARGIN, 0, sign)
+            cover = F.avg_pool2d(cover[None, None], (5, 1), stride=1, padding=(2, 0), count_include_pad=False)[0]
+            cover = F.avg_pool2d(render_mask(cover[0], geom)[None], 3, stride=1, padding=1, count_include_pad=False)[0]
+            eye = torch.lerp(eye, layer_eye, cover)
         return eye, hole_eye * (1 - filled)

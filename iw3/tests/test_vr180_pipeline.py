@@ -583,31 +583,6 @@ def test_vr180_align_background() -> None:
     assert error > 0.04
 
 
-def test_vr180_foreground_matte() -> None:
-    from iw3.vr180.plate import foreground_matte
-
-    # Left eye: background (0.2) left of a white foreground that starts at column 13, half a pixel into column 12.
-    # The depth map puts the outline at column 10
-    w = 32
-    behind = torch.full((3, 4, w), 0.2)
-    eye = behind.clone()
-    eye[:, :, 13:] = 1.0
-    eye[:, :, 12] = 0.6
-    sure = torch.zeros((1, 4, w))
-    sure[:, :, 16:] = 1
-    band = torch.zeros((1, 4, w))
-    band[:, :, 6:16] = 1
-    prior = torch.zeros((1, 4, w))
-    prior[:, :, 10:] = 1
-    alpha = foreground_matte(eye, behind, sure, band, prior, -1.0, 4)[0, 0]
-    assert float(alpha[:10].max()) < 0.01
-    assert abs(float(alpha[12]) - 0.5) < 0.05
-    assert float(alpha[13:].min()) > 0.99
-    # Where the foreground looks like the background, the depth map's outline is kept
-    alpha = foreground_matte(behind.clone(), behind, sure, band, prior, -1.0, 4)[0, 0]
-    assert torch.equal(alpha, prior[0, 0])
-
-
 def test_vr180_plate_fill() -> None:
     from iw3.vr180.pipeline import FrameRenderer, RenderOptions
     from iw3.vr180.plate import BackgroundPlate, PlateLayer
