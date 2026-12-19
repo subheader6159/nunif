@@ -11,6 +11,7 @@ from nunif.utils.ui import TorchHubDir
 from ..convergence_estimator import SOD_URL
 from ..depth_models.depth_pro2_model import DepthPro2Model, batch_preprocess, load_fov_estimator
 from ..hub_dir import HUB_MODEL_DIR
+from .tilt import tilt_histogram
 
 STATS_WIDTH = 128
 
@@ -35,6 +36,7 @@ class FrameStats:
     focal: float  # focal length / image width
     near: float  # focal-normalized inverse depth of the nearest content
     subject: float  # focal-normalized inverse depth of the subject
+    tilt: torch.Tensor | None = None  # see tilt.tilt_histogram
 
 
 def focal_from_fov(hfov: float, vfov: float, height: int, width: int) -> float:
@@ -148,7 +150,8 @@ class DepthEstimator:
             invd = self.infer_image(x)
         near = float(torch.quantile(invd.flatten(), self.analysis.near_quantile).item())
         subject = self.subject_model(x, invd)
-        return FrameStats(index=index, shot=shot, focal=focal, near=near, subject=subject)
+        tilt = tilt_histogram(invd, focal)
+        return FrameStats(index=index, shot=shot, focal=focal, near=near, subject=subject, tilt=tilt)
 
     @torch.inference_mode()
     def stream(self, x: torch.Tensor) -> torch.Tensor | None:

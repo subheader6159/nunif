@@ -68,7 +68,7 @@ def test_vr180_pipeline_image(vr180_pipeline_setup: VR180PipelineSetup) -> None:
         assert im.size == (EYE_SIZE * 2, EYE_SIZE)
 
 
-@pytest.mark.parametrize("extra", [[], ["--background-plate"], ["--pitch", "50"]])
+@pytest.mark.parametrize("extra", [[], ["--background-plate"], ["--no-auto-pitch", "--pitch", "50"]])
 def test_vr180_pipeline_video(vr180_pipeline_setup: VR180PipelineSetup, extra: list[str]) -> None:
     run([*vr180_pipeline_setup.cli, "-i", vr180_pipeline_setup.video, "--end-time", "1", *extra])
     output = os.path.join(vr180_pipeline_setup.output_dir, "sd_180_LR.mp4")
@@ -661,3 +661,25 @@ def test_vr180_pitch() -> None:
     ys, xs = torch.nonzero(canvas[2] > 0.5, as_tuple=True)
     assert abs(float(ys.float().mean() + 0.5) / 360 * 180 - 90 - 40.0) < 1.0
     assert abs(float(xs.float().mean() + 0.5) / 720 * 360 - 180) < 1.0
+
+
+def test_vr180_auto_pitch() -> None:
+    from iw3.vr180.tilt import BINS, camera_pitch, pitch_from_histogram
+
+    # A floor 1 m below the camera and a wall 3 m ahead, seen by a camera that looks down by `pitch`
+    def scene(pitch: float, wall: bool) -> torch.Tensor:
+        h = w = 256
+        f = 0.6 * w
+        c, s = math.cos(math.radians(pitch)), math.sin(math.radians(pitch))
+        y = (torch.arange(h, dtype=torch.float32) + 0.5 - h / 2).view(h, 1).expand(h, w) / f
+        floor = c * y + s  # inverse depth along the optical axis
+        invd = floor.clamp(min=1e-3)
+        if wall:
+            invd = torch.maximum(invd, ((c - s * y) / 3).clamp(min=1e-3))
+        return invd
+
+    for pitch, wall in ((0.0, True), (20.0, True), (45.0, False), (70.0, False)):
+        estimate = camera_pitch(scene(pitch, wall), 0.6)
+        assert estimate is not None and abs(estimate - pitch) < 3.0, (pitch, estimate)
+    # Nothing horizontal in view
+    assert pitch_from_histogram(torch.zeros(BINS)) is None

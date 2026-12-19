@@ -62,6 +62,7 @@ from .surround import (
     ray_cosine,
     remove_subject,
 )
+from .tilt import pitch_from_histogram
 
 OUTPUT_SUFFIX = "_180_LR"
 # Frames with at least this fraction of flattened pixels are counted in DepthLimitReport
@@ -81,8 +82,10 @@ class RenderOptions:
     supersample: int = 2
     edge_feather: float = 0.015
     fov: float | None = None
-    # Camera tilt in degrees, > 0 looking down: the picture is shown that far below eye level
+    # Camera tilt in degrees, > 0 looking down: the picture is shown that far below eye level. Measured from the
+    # depth map when auto_pitch is set (see tilt.py)
     pitch: float = 0.0
+    auto_pitch: bool = True
     fov_min: float = 60.0
     fov_max: float = 90.0
     stereo_model: str = "mlbw_l2"
@@ -195,12 +198,14 @@ class FrameRenderer:
         q_max: float | None = None,
         new_shot: bool = True,
         plate: BackgroundPlate | None = None,
+        pitch: float = 0.0,
     ) -> EyePair:
         """color: (3, H, W), invd: (h, w) focal-normalized inverse depth.
         q_max: largest apparent inverse distance (1/m) to give the stereo model room for. It should be constant for a
         video, so the model and its input scale are too. Default: the hard limit of the mapping.
         new_shot: the frame starts a shot (the subject matte is started over); frames are passed in order
-        plate: background plate of the shot; disocclusions are filled from it before inpainting"""
+        plate: background plate of the shot; disocclusions are filled from it before inpainting
+        pitch: camera tilt in degrees, > 0 looking down"""
         color = color.float()
         H, W = color.shape[-2:]
         surround = self.options.surround
@@ -211,7 +216,7 @@ class FrameRenderer:
             eye_size=eye_size,
             supersample=self.options.supersample,
             edge_feather=surround.blend if surround is not None else self.options.edge_feather,
-            pitch=self.options.pitch,
+            pitch=pitch,
         )
         ipd = self.options.settings.ipd
         if self.stabilizer is not None:
@@ -394,6 +399,18 @@ def compose_frame(pair: EyePair, eye_size: int, surrounds: dict[int, Surround] |
     return compose_sbs_over(pair.left, pair.right, pair.sg, under_left, under_right)
 
 
+def shot_pitch(stats: list[FrameStats], options: RenderOptions) -> float:
+    """Camera tilt in degrees: options.pitch, or measured from the depth maps of the frames (0 when they show no
+    horizontal surface)."""
+    if not options.auto_pitch:
+        return options.pitch
+    hists = [st.tilt for st in stats if st.tilt is not None]
+    if not hists:
+        return 0.0
+    pitch = pitch_from_histogram(torch.stack(hists).mean(dim=0))
+    return 0.0 if pitch is None else round(pitch, 1)
+
+
 def image_mapping(
     x: torch.Tensor, estimator: DepthEstimator, options: RenderOptions
 ) -> tuple[torch.Tensor, FrameStats, float, ShotMapping]:
@@ -423,6 +440,7 @@ def convert_image(
     if options.autocrop:
         x = AutoCrop.from_image(x, mode="black").crop(x)
     invd, stats, fov, mapping = image_mapping(x, estimator, options)
+    pitch = shot_pitch([stats], options)
     eye_size = options.eye_size or options.eye_size_low_fps
     surrounds = None
     if options.surround is not None:
@@ -440,11 +458,11 @@ def convert_image(
             eye_size,
             cache_name=cache_name,
             external=options.surround_panorama,
-            pitch=options.pitch,
+            pitch=pitch,
         )
     q_max = float(mapping(torch.tensor([stats.near / stats.focal]))[0]) / options.settings.hard_limit_ratio
     limited_frames = renderer.depth_limit.limited_frames
-    pair = renderer.render(x, invd, mapping, stats.focal, fov, eye_size, q_max=q_max)
+    pair = renderer.render(x, invd, mapping, stats.focal, fov, eye_size, q_max=q_max, pitch=pitch)
     depth_limited = renderer.depth_limit.limited_frames > limited_frames
     inpainter = renderer.create_inpainter(video=False)
     if inpainter is not None:
@@ -453,6 +471,7 @@ def convert_image(
     return out, {
         "source_hfov": hfov_from_focal(stats.focal),
         "display_fov": fov,
+        "pitch": pitch,
         "magnification": stats.focal / display_focal(fov),
         "subject_distance": stats.focal / stats.subject,
         "nearest_distance": stats.focal / max(stats.near, 1e-6),
@@ -483,18 +502,20 @@ def process_image(
 
 def surround_canvas_image(
     x: torch.Tensor, estimator: DepthEstimator, options: RenderOptions, width: int
-) -> tuple[torch.Tensor, float]:
+) -> tuple[torch.Tensor, float, float]:
     """Canvas for panorama outpainting models: a 360x180 equirect (3, width // 2, width), green except for the image
-    (3, H, W) in the center at the display FOV. Returns the canvas and the display FOV."""
+    (3, H, W) straight ahead at the display FOV, as far below eye level as the camera looks down. Returns the canvas,
+    the display FOV and the camera pitch."""
     settings = options.surround or SurroundSettings()
     x = x.to(estimator.device)
     if options.autocrop:
         x = AutoCrop.from_image(x, mode="black").crop(x)
-    _, _, fov, _ = image_mapping(x, estimator, options)
+    _, stats, fov, _ = image_mapping(x, estimator, options)
+    pitch = shot_pitch([stats], options)
     plate = plate_frame(x, settings).to(estimator.device).float() / 255
     if settings.remove_subject:
         plate = remove_subject(plate, estimator, settings)
-    return erp360_canvas(plate, fov, width, pitch=options.pitch), fov
+    return erp360_canvas(plate, fov, width, pitch=pitch), fov, pitch
 
 
 def surround_canvas_video(
@@ -504,7 +525,7 @@ def surround_canvas_video(
     width: int,
     stop_event: threading.Event | None = None,
     tqdm_fn: Any = None,
-) -> tuple[torch.Tensor, float]:
+) -> tuple[torch.Tensor, float, float]:
     """Like surround_canvas_image, for a video from a static camera. The frame is the median of sampled frames.
     The display FOV is the one process_video uses with the same options (single shot)."""
     settings = options.surround or SurroundSettings()
@@ -522,7 +543,7 @@ def surround_canvas_video(
     plate = aligned_median(picked, estimator.device)
     if settings.remove_subject:
         plate = remove_subject(plate, estimator, settings)
-    return erp360_canvas(plate, plan.display_fov, width, pitch=options.pitch), plan.display_fov
+    return erp360_canvas(plate, plan.display_fov, width, pitch=plan.pitch), plan.display_fov, plan.pitch
 
 
 @dataclass
@@ -539,6 +560,8 @@ class VideoPlan:
     display_fov: float
     shots: dict[int, ShotSamples]
     smooth_frames: float
+    # Camera tilt in degrees, > 0 looking down
+    pitch: float = 0.0
 
     def frame_mapping(self, index: int, shot: int, settings: StereoSettings) -> tuple[ShotMapping, float]:
         if shot not in self.shots:
@@ -614,6 +637,7 @@ def build_plan(stats: list[FrameStats], frame_count: int, fps: float, options: R
     return VideoPlan(
         fps=fps,
         display_fov=clamp_fov(fov, options),
+        pitch=shot_pitch(stats, options),
         shots=shots,
         smooth_frames=options.smooth_sec * fps,
     )
@@ -902,6 +926,7 @@ class RenderCallback:
                 q_max=self.q_max,
                 new_shot=new_shot,
                 plate=self.plates.get(shot) if self.plates is not None else None,
+                pitch=self.plan.pitch,
             )
             pair.shot = shot
             if surround is not None and self.options.surround is not None:
@@ -993,7 +1018,7 @@ def process_video(
             eye_size=eye_size,
             cache_name=path.splitext(path.basename(input_path))[0],
             external=options.surround_panorama,
-            pitch=options.pitch,
+            pitch=plan.pitch,
         )
     codec = select_video_codec(options)
     estimator.model.reset()
@@ -1035,6 +1060,7 @@ def process_video(
         print(message, file=sys.stderr)
     return {
         "display_fov": plan.display_fov,
+        "pitch": plan.pitch,
         "shots": float(len(plan.shots)),
         "eye_size": float(eye_size),
         "depth_limited_frames": float(renderer.depth_limit.limited_frames),
