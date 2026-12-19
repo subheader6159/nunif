@@ -151,10 +151,15 @@ def view_to_panorama(
 
 
 def erp360_canvas(
-    plate: torch.Tensor, display_fov: float, width: int, background: tuple[float, float, float] = (0.0, 1.0, 0.0)
+    plate: torch.Tensor,
+    display_fov: float,
+    width: int,
+    background: tuple[float, float, float] = (0.0, 1.0, 0.0),
+    pitch: float = 0.0,
 ) -> torch.Tensor:
-    """360x180 equirect canvas (3, width // 2, width) with the plate (3, h, w) shown at `display_fov` (horizontal) in
-    the center and `background` elsewhere. Input for panorama outpainting models."""
+    """360x180 equirect canvas (3, width // 2, width) with the plate (3, h, w) shown at `display_fov` (horizontal)
+    straight ahead, `pitch` degrees below eye level, and `background` elsewhere. Input for panorama outpainting
+    models."""
     device = plate.device
     H = width // 2
     h, w = plate.shape[-2:]
@@ -169,7 +174,8 @@ def erp360_canvas(
     lon = (torch.arange(width, device=device, dtype=torch.float32) + 0.5) / width * 2 * math.pi - math.pi
     lat = (torch.arange(H, device=device, dtype=torch.float32) + 0.5) / H * math.pi - HALF_PI
     lat, lon = torch.meshgrid(lat, lon, indexing="ij")
-    x, y, z = lat.cos() * lon.sin(), lat.sin(), lat.cos() * lon.cos()
+    d = torch.stack([lat.cos() * lon.sin(), lat.sin(), lat.cos() * lon.cos()])
+    x, y, z = torch.einsum("ji,jhw->ihw", rotation(0.0, pitch, device), d)  # world -> view
     front = z > 1e-6
     zc = z.clamp(min=1e-6)
     gx = (focal * x / zc + w / 2) / w * 2 - 1
@@ -455,13 +461,14 @@ OutpaintFn = Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]
 
 
 def outpaint_panorama(
-    plate: torch.Tensor, display_fov: float, settings: SurroundSettings, outpaint: OutpaintFn
+    plate: torch.Tensor, display_fov: float, settings: SurroundSettings, outpaint: OutpaintFn, pitch: float = 0.0
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """plate: (3, h, w) shown at `display_fov` (horizontal). Returns panorama (3, S, S) and coverage (1, S, S)."""
+    """plate: (3, h, w) shown at `display_fov` (horizontal), `pitch` degrees below eye level. Returns panorama
+    (3, S, S) and coverage (1, S, S)."""
     S = settings.panorama_size
     device = plate.device
     plate_focal = (plate.shape[-1] / 2) / math.tan(math.radians(display_fov) / 2)
-    pano, known = view_to_panorama(plate.float(), torch.eye(3, device=device), plate_focal, S)
+    pano, known = view_to_panorama(plate.float(), rotation(0.0, pitch, device), plate_focal, S)
     known = (known > 0.5).float()
     n = settings.view_size
     focal = (n / 2) / math.tan(math.radians(settings.view_fov) / 2)
@@ -510,6 +517,7 @@ def panorama_inverse_distance(
     display_fov: float,
     estimator: DepthEstimator,
     settings: SurroundSettings,
+    pitch: float = 0.0,
 ) -> torch.Tensor:
     """Inverse ray distance (1/m) of the panorama (1, S, S), in the scale of the plate's metric depth."""
     S = pano.shape[-1]
@@ -517,7 +525,7 @@ def panorama_inverse_distance(
     display_focal_norm = 0.5 / math.tan(math.radians(display_fov) / 2)
     p_plate = view_inverse_distance(estimator, plate, plate_focal_norm)
     h, w = p_plate.shape
-    p, have = view_to_panorama(p_plate[None], torch.eye(3, device=device), display_focal_norm * w, S)
+    p, have = view_to_panorama(p_plate[None], rotation(0.0, pitch, device), display_focal_norm * w, S)
     have = (have > 0.5).float()
     n = settings.view_size
     focal = (n / 2) / math.tan(math.radians(settings.view_fov) / 2)
@@ -695,11 +703,11 @@ class ShotInput:
     mapping: ShotMapping
 
 
-def paste_plate(pano: torch.Tensor, plate: torch.Tensor, display_fov: float) -> torch.Tensor:
+def paste_plate(pano: torch.Tensor, plate: torch.Tensor, display_fov: float, pitch: float = 0.0) -> torch.Tensor:
     """Blend the plate (3, h, w) into a 180x180 panorama (3, S, S) at `display_fov`, feathered inside its border."""
     S = pano.shape[-1]
     focal = (plate.shape[-1] / 2) / math.tan(math.radians(display_fov) / 2)
-    back, valid = view_to_panorama(plate.float(), torch.eye(3, device=pano.device), focal, S)
+    back, valid = view_to_panorama(plate.float(), rotation(0.0, pitch, pano.device), focal, S)
     return torch.lerp(pano, back, inner_feather((valid > 0.5).float(), max(S // 256, 2)))
 
 
@@ -714,12 +722,13 @@ def build_surrounds(
     cache_name: str,
     make_outpainter: Callable[[], OutpaintFn] | None = None,
     external: torch.Tensor | None = None,
+    pitch: float = 0.0,
 ) -> dict[int, Surround]:
     """Build the surround of each shot. `cache_name` identifies the input in cache file names.
 
-    external: a finished 360x180 or 180x180 equirect panorama (3, H, W) with the frame in the center at
-    `display_fov`, e.g. from a panorama outpainting model. When given, it is used for every shot and nothing is
-    outpainted here.
+    external: a finished 360x180 or 180x180 equirect panorama (3, H, W) with the frame straight ahead at
+    `display_fov`, `pitch` degrees below eye level, e.g. from a panorama outpainting model. When given, it is used
+    for every shot and nothing is outpainted here.
     """
     device = estimator.device
     plates = {shot: aligned_median(s.frames[: max(settings.plate_frames, 1)], device) for shot, s in shots.items()}
@@ -730,7 +739,7 @@ def build_surrounds(
         if external is not None:
             pano = panorama_front(external.to(device), settings.panorama_size).clamp(0, 1)
             if settings.paste_plate:
-                pano = paste_plate(pano, plate, display_fov)
+                pano = paste_plate(pano, plate, display_fov, pitch)
             panoramas[shot] = (pano, torch.ones_like(pano[:1]))
             continue
         key = cache_key(
@@ -739,6 +748,7 @@ def build_surrounds(
                 shot,
                 tuple(plate.shape),
                 round(display_fov, 3),
+                *([round(pitch, 3)] if pitch else []),
                 settings.prompt,
                 settings.base_model,
                 settings.transformer,
@@ -771,7 +781,7 @@ def build_surrounds(
         torch.cuda.empty_cache()
         outpaint = make_outpainter() if make_outpainter is not None else FluxFillOutpainter(settings, device)
         for shot, prefix in todo:
-            pano, known = outpaint_panorama(clean[shot], display_fov, settings, outpaint)
+            pano, known = outpaint_panorama(clean[shot], display_fov, settings, outpaint, pitch)
             panoramas[shot] = (pano, known)
             if prefix:
                 save_cached(prefix, pano, known)
@@ -785,7 +795,9 @@ def build_surrounds(
     surrounds = {}
     for shot, (pano, known) in panoramas.items():
         s = shots[shot]
-        p = panorama_inverse_distance(pano, known, plates[shot], s.source_focal, display_fov, estimator, settings)
+        p = panorama_inverse_distance(
+            pano, known, plates[shot], s.source_focal, display_fov, estimator, settings, pitch
+        )
         q = s.mapping(p)
         alpha = inner_feather(known, max(settings.panorama_size // 256, 1))
         eyes = [

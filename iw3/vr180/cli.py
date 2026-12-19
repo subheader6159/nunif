@@ -259,6 +259,13 @@ def create_parser() -> argparse.ArgumentParser:
 
     g = parser.add_argument_group("output")
     g.add_argument("--fov", type=float, help="fixed display horizontal FOV in degrees. auto when omitted")
+    g.add_argument(
+        "--pitch",
+        type=float,
+        default=R.pitch,
+        help="camera tilt in degrees, > 0 looking down: the picture is shown that far below eye level. "
+        "The surround panorama must be made with the same pitch",
+    )
     g.add_argument("--fov-min", type=float, default=R.fov_min, help="lower limit of the auto display FOV")
     g.add_argument("--fov-max", type=float, default=R.fov_max, help="upper limit of the auto display FOV")
     g.add_argument("--eye-size", type=int, help="output size per eye. overrides the automatic size")
@@ -497,6 +504,7 @@ def build_options(args: argparse.Namespace) -> tuple["RenderOptions", "AnalysisS
         supersample=args.supersample,
         edge_feather=args.edge_feather,
         fov=args.fov,
+        pitch=args.pitch,
         fov_min=args.fov_min,
         fov_max=args.fov_max,
         stereo_model=args.stereo_model,

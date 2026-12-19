@@ -81,6 +81,8 @@ class RenderOptions:
     supersample: int = 2
     edge_feather: float = 0.015
     fov: float | None = None
+    # Camera tilt in degrees, > 0 looking down: the picture is shown that far below eye level
+    pitch: float = 0.0
     fov_min: float = 60.0
     fov_max: float = 90.0
     stereo_model: str = "mlbw_l2"
@@ -209,6 +211,7 @@ class FrameRenderer:
             eye_size=eye_size,
             supersample=self.options.supersample,
             edge_feather=surround.blend if surround is not None else self.options.edge_feather,
+            pitch=self.options.pitch,
         )
         ipd = self.options.settings.ipd
         if self.stabilizer is not None:
@@ -437,6 +440,7 @@ def convert_image(
             eye_size,
             cache_name=cache_name,
             external=options.surround_panorama,
+            pitch=options.pitch,
         )
     q_max = float(mapping(torch.tensor([stats.near / stats.focal]))[0]) / options.settings.hard_limit_ratio
     limited_frames = renderer.depth_limit.limited_frames
@@ -490,7 +494,7 @@ def surround_canvas_image(
     plate = plate_frame(x, settings).to(estimator.device).float() / 255
     if settings.remove_subject:
         plate = remove_subject(plate, estimator, settings)
-    return erp360_canvas(plate, fov, width), fov
+    return erp360_canvas(plate, fov, width, pitch=options.pitch), fov
 
 
 def surround_canvas_video(
@@ -518,7 +522,7 @@ def surround_canvas_video(
     plate = aligned_median(picked, estimator.device)
     if settings.remove_subject:
         plate = remove_subject(plate, estimator, settings)
-    return erp360_canvas(plate, plan.display_fov, width), plan.display_fov
+    return erp360_canvas(plate, plan.display_fov, width, pitch=options.pitch), plan.display_fov
 
 
 @dataclass
@@ -989,6 +993,7 @@ def process_video(
             eye_size=eye_size,
             cache_name=path.splitext(path.basename(input_path))[0],
             external=options.surround_panorama,
+            pitch=options.pitch,
         )
     codec = select_video_codec(options)
     estimator.model.reset()

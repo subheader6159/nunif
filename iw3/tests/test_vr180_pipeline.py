@@ -68,7 +68,7 @@ def test_vr180_pipeline_image(vr180_pipeline_setup: VR180PipelineSetup) -> None:
         assert im.size == (EYE_SIZE * 2, EYE_SIZE)
 
 
-@pytest.mark.parametrize("extra", [[], ["--background-plate"]])
+@pytest.mark.parametrize("extra", [[], ["--background-plate"], ["--pitch", "50"]])
 def test_vr180_pipeline_video(vr180_pipeline_setup: VR180PipelineSetup, extra: list[str]) -> None:
     run([*vr180_pipeline_setup.cli, "-i", vr180_pipeline_setup.video, "--end-time", "1", *extra])
     output = os.path.join(vr180_pipeline_setup.output_dir, "sd_180_LR.mp4")
@@ -637,3 +637,27 @@ def test_vr180_plate_fill() -> None:
     for side in ("left", "right"):
         assert torch.equal(getattr(other, f"{side}_hole"), getattr(plain, f"{side}_hole"))
         assert torch.allclose(getattr(other, side).float(), getattr(plain, side).float(), atol=1e-4)
+
+
+def test_vr180_pitch() -> None:
+    from iw3.vr180.render import RenderGeometry, get_sample_grid
+    from iw3.vr180.surround import erp360_canvas
+
+    # The center of the picture is shown `pitch` degrees below eye level, straight ahead
+    E = 360
+    for pitch in (0.0, 40.0):
+        geom = RenderGeometry(
+            src_h=256, src_w=256, fov_deg=90.0, eye_size=E, supersample=1, edge_feather=0.01, pitch=pitch
+        )
+        sg = get_sample_grid(geom, torch.device("cpu"))
+        i = int((sg.grid[0, ..., 0].abs() + sg.grid[0, ..., 1].abs()).argmin())
+        row, col = divmod(i, sg.grid.shape[2])
+        assert abs((sg.y0 + row + 0.5) / E * 180 - 90 - pitch) < 1.0
+        assert abs((sg.x0 + col + 0.5) / E * 180 - 90) < 1.0
+
+    plate = torch.zeros((3, 64, 64))
+    plate[2, 28:36, 28:36] = 1.0
+    canvas = erp360_canvas(plate, 90.0, 720, background=(0.0, 0.0, 0.0), pitch=40.0)
+    ys, xs = torch.nonzero(canvas[2] > 0.5, as_tuple=True)
+    assert abs(float(ys.float().mean() + 0.5) / 360 * 180 - 90 - 40.0) < 1.0
+    assert abs(float(xs.float().mean() + 0.5) / 720 * 360 - 180) < 1.0

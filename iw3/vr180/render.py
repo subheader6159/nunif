@@ -50,6 +50,8 @@ class RenderGeometry:
     eye_size: int
     supersample: int
     edge_feather: float
+    # Camera tilt in degrees, > 0 looking down: the picture is shown below eye level, and the eyes stay level
+    pitch: float = 0.0
 
     @property
     def focal(self) -> float:
@@ -76,6 +78,30 @@ def _smoothstep(x: torch.Tensor) -> torch.Tensor:
     return x * x * (3 - 2 * x)
 
 
+def _source_coords(
+    lon: torch.Tensor, lat: torch.Tensor, geom: RenderGeometry
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Source coordinates u, v of the rays of equirect pixels (lon, lat), and where the ray is in front of the camera.
+    Rays behind it get coordinates far outside the picture."""
+    f = geom.focal
+    H, W = geom.src_h, geom.src_w
+    if geom.pitch == 0.0:
+        # Ray directions are restricted to the front hemisphere by the bounding box
+        u = torch.tan(lon) * f + W / 2
+        v = torch.tan(lat) / torch.cos(lon) * f + H / 2
+        return u, v, torch.ones_like(u, dtype=torch.bool)
+    p = math.radians(geom.pitch)
+    x, y, z = lat.cos() * lon.sin(), lat.sin(), lat.cos() * lon.cos()
+    # World to camera: the camera looks down by `pitch`
+    ry = math.cos(p) * y - math.sin(p) * z
+    rz = math.sin(p) * y + math.cos(p) * z
+    front = rz > 1e-6
+    rz = rz.clamp(min=1e-6)
+    u = torch.where(front, x / rz * f + W / 2, torch.full_like(x, -10.0 * W))
+    v = torch.where(front, ry / rz * f + H / 2, torch.full_like(x, -10.0 * H))
+    return u, v, front
+
+
 def get_sample_grid(geom: RenderGeometry, device: torch.device) -> SampleGrid:
     key = (geom, device)
     cached = _GRID_CACHE.get(key)
@@ -94,20 +120,33 @@ def get_sample_grid(geom: RenderGeometry, device: torch.device) -> SampleGrid:
         hi = math.ceil((0.5 + max_angle / math.pi) * E) + 2
         return max(lo, 0), min(hi, E)
 
-    x0, x1 = pixel_range(lon_max)
-    y0, y1 = pixel_range(lat_max)
+    if geom.pitch == 0.0:
+        x0, x1 = pixel_range(lon_max)
+        y0, y1 = pixel_range(lat_max)
+    else:
+        # Bounding box of the pixels that show the picture, from a coarse grid
+        step = 8
+        t = (torch.arange(0, E, step, device=device, dtype=torch.float64) + 0.5) * deg_per_px - math.pi / 2
+        clat, clon = torch.meshgrid(t, t, indexing="ij")
+        cu, cv, front = _source_coords(clon, clat, geom)
+        inside = front & (cu >= 0) & (cu <= W) & (cv >= 0) & (cv <= H)
+        if not bool(inside.any()):
+            raise ValueError("the picture is not in view at this pitch")
+        rows = torch.nonzero(inside.any(dim=1)).flatten()
+        cols = torch.nonzero(inside.any(dim=0)).flatten()
+        y0, y1 = max(int(rows[0]) * step - 2 * step, 0), min((int(rows[-1]) + 1) * step + 2 * step, E)
+        x0, x1 = max(int(cols[0]) * step - 2 * step, 0), min((int(cols[-1]) + 1) * step + 2 * step, E)
     xs = torch.arange(x0 * ss, x1 * ss, device=device, dtype=torch.float64)
     ys = torch.arange(y0 * ss, y1 * ss, device=device, dtype=torch.float64)
     lon = ((xs + 0.5) / ss) * deg_per_px - math.pi / 2
     lat = ((ys + 0.5) / ss) * deg_per_px - math.pi / 2
     lat, lon = torch.meshgrid(lat, lon, indexing="ij")
-    # Ray directions are restricted to the front hemisphere by the bounding box.
     # u, v: source coordinates where 0 and W (H) are the outer edges of the border pixels
-    u = torch.tan(lon) * f + W / 2
-    v = torch.tan(lat) / torch.cos(lon) * f + H / 2
+    u, v, front = _source_coords(lon, lat, geom)
 
     feather = max(geom.edge_feather * W, 1e-3)
     alpha = _smoothstep(torch.minimum(u, W - u) / feather) * _smoothstep(torch.minimum(v, H - v) / feather)
+    alpha = alpha * front
     alpha = F.avg_pool2d(alpha[None, None].float(), ss)[0]
 
     gx = (u - 0.5) / max(W - 1, 1) * 2 - 1
