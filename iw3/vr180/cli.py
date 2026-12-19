@@ -182,6 +182,12 @@ def create_parser() -> argparse.ArgumentParser:
     g = parser.add_argument_group("holes and inpainting")
     g.add_argument("--no-inpaint", action="store_true", help="disable disocclusion inpainting")
     g.add_argument(
+        "--soft-edges",
+        action="store_true",
+        help="render the subject's soft edges (hair, motion blur) as a separate foreground layer, from an alpha matte "
+        "of the subject (MatAnyone 2, non-commercial license)",
+    )
+    g.add_argument(
         "--inpaint-model",
         type=str,
         default=R.inpaint_model,
@@ -479,6 +485,7 @@ def build_options(args: argparse.Namespace) -> tuple["RenderOptions", "AnalysisS
         max_divergence=args.max_divergence,
         inpaint=not args.no_inpaint,
         inpaint_model=args.inpaint_model,
+        soft_edges=args.soft_edges,
         holes=HoleSettings(
             span=args.hole_span,
             stretch=args.hole_stretch,

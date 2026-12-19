@@ -311,6 +311,37 @@ def test_vr180_m2svid_tiles() -> None:
     assert float(diff[:, 30:50, 102:108].mean()) > 0.01
 
 
+def test_vr180_matte_layer() -> None:
+    from iw3.vr180.layers import MatteLayerSettings, composite, forward_warp, matte_layer
+
+    H, W = 128, 256
+    # Subject on the left (x < 128) with a soft edge over 16 px; shift 8 px on the subject, 1 px behind it
+    x = torch.arange(W, dtype=torch.float32)
+    matte = ((136 - x) / 16).clamp(0, 1).expand(H, W)
+    color = torch.stack([torch.full((H, W), 0.9), torch.full((H, W), 0.1), torch.full((H, W), 0.1)])
+    background = torch.tensor([0.1, 0.1, 0.9]).view(3, 1, 1)
+    color = color * matte + background * (1 - matte)
+    delta = torch.where(torch.arange(64) < 30, 8.0, 1.0).expand(32, 64)
+    # The defaults are for full-size frames; this one is 256 px wide
+    layer, delta_fg, replaced = matte_layer(color, delta, matte, MatteLayerSettings(depth_radius=64))
+    assert layer.shape == (4, H, W) and delta_fg.shape == (H, W) and replaced.shape == (1, H, W)
+    # The layer covers the soft edge, not the inside of the subject or the background
+    assert float(layer[3, :, 40].max()) == 0.0 and float(layer[3, :, 200].max()) == 0.0
+    assert float(layer[3, :, 128].min()) > 0.3
+    # Its color is the subject's (premultiplied), its shift the subject's
+    fg = layer[:3, :, 128] / layer[3, :, 128]
+    assert float((fg - torch.tensor([0.9, 0.1, 0.1]).view(3, 1)).abs().max()) < 0.05
+    assert abs(float(delta_fg[:, 128].mean()) - 8.0) < 0.5
+    assert float(replaced[0, :, 128].min()) == 1.0 and float(replaced[0, :, 40].max()) == 0.0
+    # Forward warp: content moves by -sign * delta
+    dot = torch.zeros((4, 1, 32))
+    dot[:, 0, 10] = 1.0
+    moved = forward_warp(dot, torch.full((1, 32), 3.0), 1.0)
+    assert float(moved[3, 0, 7]) == 1.0
+    out = composite(torch.zeros((3, 1, 32)), moved)
+    assert float(out[0, 0, 7]) == 1.0 and float(out[0, 0, 10]) == 0.0
+
+
 def test_vr180_surround_projection_round_trip() -> None:
     from iw3.vr180.surround import panorama_to_view, rotation, view_to_panorama
 

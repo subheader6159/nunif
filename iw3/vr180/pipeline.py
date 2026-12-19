@@ -22,6 +22,8 @@ from ..dilation import dilate_edge, edge_dilation_is_enabled
 from ..hub_dir import HUB_MODEL_DIR
 from .depth import DepthEstimator, FrameStats, hfov_from_focal
 from .inpaint import DEFAULT_INPAINT_MODEL, REFERENCE_MODELS, EyeInpainter
+from .layers import MatteLayerSettings, composite, forward_warp, matte_layer
+from .matting import SubjectMatting, subject_mask
 from .render import (
     EyePair,
     HoleSettings,
@@ -71,6 +73,9 @@ class RenderOptions:
     max_divergence: float = 10.0
     inpaint: bool = True
     inpaint_model: str = DEFAULT_INPAINT_MODEL
+    # Render the subject's soft edges (hair, motion blur) as a separate foreground layer over the inpainted
+    # background, from an alpha matte of the subject (MatAnyone 2)
+    soft_edges: bool = False
     holes: HoleSettings = field(default_factory=HoleSettings)
     inpaint_overlap_frames: int = 3
     inpaint_blend_size: int = 7
@@ -138,6 +143,10 @@ class FrameRenderer:
         self.device = device
         self.warper = MLBWWarper(options.stereo_model, device)
         self.depth_limit = DepthLimitReport()
+        self.matting: SubjectMatting | None = None
+        if options.soft_edges:
+            with TorchHubDir(HUB_MODEL_DIR):
+                self.matting = SubjectMatting(device)
 
     @torch.inference_mode()
     def render(
@@ -149,10 +158,12 @@ class FrameRenderer:
         fov: float,
         eye_size: int,
         q_max: float | None = None,
+        new_shot: bool = True,
     ) -> EyePair:
         """color: (3, H, W), invd: (h, w) focal-normalized inverse depth.
         q_max: largest apparent inverse distance (1/m) to give the stereo model room for. It should be constant for a
-        video, so the model and its input scale are too. Default: the hard limit of the mapping."""
+        video, so the model and its input scale are too. Default: the hard limit of the mapping.
+        new_shot: the frame starts a shot (the subject matte is started over); frames are passed in order"""
         color = color.float()
         H, W = color.shape[-2:]
         surround = self.options.surround
@@ -191,13 +202,32 @@ class FrameRenderer:
             depth = dilate_edge(depth[None, None], self.options.edge_dilation)[0, 0]
         delta = depth * max_shift
 
-        left, sg = render_eye(color, self.warper.fields(depth, divergence, -1.0), geom)
-        right, _ = render_eye(color, self.warper.fields(depth, divergence, 1.0), geom)
+        fields_left = self.warper.fields(depth, divergence, -1.0)
+        fields_right = self.warper.fields(depth, divergence, 1.0)
+        left, sg = render_eye(color, fields_left, geom)
+        right, _ = render_eye(color, fields_right, geom)
         pair = EyePair(left=left, right=right, sg=sg)
+        replaced = None
+        if self.matting is not None:
+            if new_shot or self.matting.processor is None:
+                matte = self.matting.start(color, subject_mask(p, mapping.subject))
+            else:
+                matte = self.matting.step(color)
+            fg, delta_fg, replaced = matte_layer(color.clamp(0, 1), delta, matte, MatteLayerSettings())
+            no_shift = shift_fields(torch.zeros_like(delta), 1.0, W)
+            pair.left_fg, _ = render_eye(forward_warp(fg, delta_fg, -1.0), no_shift, geom)
+            pair.right_fg, _ = render_eye(forward_warp(fg, delta_fg, 1.0), no_shift, geom)
+            if not self.options.inpaint:
+                pair.left, pair.right = composite(pair.left, pair.left_fg), composite(pair.right, pair.right_fg)
+                pair.left_fg = pair.right_fg = None
         if self.options.inpaint:
             delta_depth = delta * (delta.shape[-1] / W)
             pair.left_hole = render_mask(hole_mask(delta_depth, -1.0, self.options.holes), geom)
             pair.right_hole = render_mask(hole_mask(delta_depth, 1.0, self.options.holes), geom)
+            if replaced is not None:
+                # Where the base render shows the soft edge pixels, it gets background; the layer goes on top
+                pair.left_hole = torch.maximum(pair.left_hole, render_eye(replaced, fields_left, geom)[0])
+                pair.right_hole = torch.maximum(pair.right_hole, render_eye(replaced, fields_right, geom)[0])
             if self.options.inpaint_model in REFERENCE_MODELS:
                 pair.center, _ = render_eye(color, shift_fields(torch.zeros_like(delta), 1.0, W), geom)
         return pair
@@ -691,10 +721,11 @@ class RenderCallback:
             surround = self.surrounds.get(shot) if self.surrounds is not None else None
             if surround is not None and (shot != self.render_shot or index == 0):
                 surround.reset()
+            new_shot = shot != self.render_shot
             self.render_shot = shot
             mapping, focal = self.plan.frame_mapping(index, shot, self.options.settings)
             pair = self.renderer.render(
-                color, invd, mapping, focal, self.plan.display_fov, self.eye_size, q_max=self.q_max
+                color, invd, mapping, focal, self.plan.display_fov, self.eye_size, q_max=self.q_max, new_shot=new_shot
             )
             pair.shot = shot
             if surround is not None and self.options.surround is not None:

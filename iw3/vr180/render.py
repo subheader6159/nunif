@@ -257,6 +257,9 @@ class EyePair:
     right_hole: torch.Tensor | None = None
     # Source view rendered into the window without disparity, for inpainting models that need it
     center: torch.Tensor | None = None
+    # Soft depth edge layers (4, h, w), composited over the eyes after inpainting (see layers.py)
+    left_fg: torch.Tensor | None = None
+    right_fg: torch.Tensor | None = None
     shot: int = 0
     # Surround drift compensation (equirect pixels) and exposure gain for this frame
     surround_shift: tuple[float, float] = (0.0, 0.0)

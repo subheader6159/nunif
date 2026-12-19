@@ -16,6 +16,7 @@ from nunif.device import autocast, create_device
 from nunif.models import load_model
 
 from ..inpaint_utils import load_image_inpaint_model, load_video_inpaint_model
+from .layers import composite
 from .render import EyePair, HoleSettings
 
 # Sequence length of the video inpainting models, unless the model has seq_len (never shorter than this)
@@ -213,10 +214,25 @@ class EyeInpainter:
             assert len(references) == len(frames), "this inpainting model needs EyePair.center"
         left = self._inpaint_eye([f.left for f in frames], left_holes, flip=True, references=references)
         right = self._inpaint_eye([f.right for f in frames], right_holes, flip=False, references=references)
-        return [
-            replace(f, left=left[i], right=right[i], left_hole=None, right_hole=None, center=None)
-            for i, f in enumerate(frames)
-        ]
+        out = []
+        for i, f in enumerate(frames):
+            eye_l, eye_r = left[i], right[i]
+            if f.left_fg is not None and f.right_fg is not None:
+                eye_l = composite(eye_l, f.left_fg.to(eye_l.device))
+                eye_r = composite(eye_r, f.right_fg.to(eye_r.device))
+            out.append(
+                replace(
+                    f,
+                    left=eye_l,
+                    right=eye_r,
+                    left_hole=None,
+                    right_hole=None,
+                    center=None,
+                    left_fg=None,
+                    right_fg=None,
+                )
+            )
+        return out
 
     @torch.inference_mode()
     def push(self, frame: EyePair) -> list[EyePair]:
@@ -229,6 +245,8 @@ class EyeInpainter:
             left_hole=frame.left_hole.half().to(store),
             right_hole=frame.right_hole.half().to(store),
             center=frame.center.half().to(store) if frame.center is not None else None,
+            left_fg=frame.left_fg.half().to(store) if frame.left_fg is not None else None,
+            right_fg=frame.right_fg.half().to(store) if frame.right_fg is not None else None,
         )
         if not self.queue:
             self.queue = [frame] * self.context
