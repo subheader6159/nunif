@@ -207,13 +207,12 @@ class FrameRenderer:
         left, sg = render_eye(color, fields_left, geom)
         right, _ = render_eye(color, fields_right, geom)
         pair = EyePair(left=left, right=right, sg=sg)
-        replaced = None
         if self.matting is not None:
             if new_shot or self.matting.processor is None:
                 matte = self.matting.start(color, subject_mask(p, mapping.subject))
             else:
                 matte = self.matting.step(color)
-            fg, delta_fg, replaced = matte_layer(color.clamp(0, 1), delta, matte, MatteLayerSettings())
+            fg, delta_fg = matte_layer(color.clamp(0, 1), delta, matte, MatteLayerSettings())
             no_shift = shift_fields(torch.zeros_like(delta), 1.0, W)
             pair.left_fg, _ = render_eye(forward_warp(fg, delta_fg, -1.0), no_shift, geom)
             pair.right_fg, _ = render_eye(forward_warp(fg, delta_fg, 1.0), no_shift, geom)
@@ -224,10 +223,6 @@ class FrameRenderer:
             delta_depth = delta * (delta.shape[-1] / W)
             pair.left_hole = render_mask(hole_mask(delta_depth, -1.0, self.options.holes), geom)
             pair.right_hole = render_mask(hole_mask(delta_depth, 1.0, self.options.holes), geom)
-            if replaced is not None:
-                # Where the base render shows the soft edge pixels, it gets background; the layer goes on top
-                pair.left_hole = torch.maximum(pair.left_hole, render_eye(replaced, fields_left, geom)[0])
-                pair.right_hole = torch.maximum(pair.right_hole, render_eye(replaced, fields_right, geom)[0])
             if self.options.inpaint_model in REFERENCE_MODELS:
                 pair.center, _ = render_eye(color, shift_fields(torch.zeros_like(delta), 1.0, W), geom)
         return pair

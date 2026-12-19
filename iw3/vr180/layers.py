@@ -3,8 +3,8 @@
 A depth map has one depth per pixel, but at a soft edge a pixel is a blend of the subject and the background. Warped
 with one depth, such pixels are either smeared across the disocclusion or, when it is inpainted, cut off. Here the
 subject's alpha matte (see matting.py) splits the pixels along the subject's outline into a foreground color with an
-alpha and a background color. The base render, with those pixels inpainted as background, is then covered with the
-foreground layer, which moves with the subject's depth. Away from the outline the base render is used as it is.
+alpha and a background color. The base render is covered with the foreground layer, which moves with the subject's
+depth. Away from the outline the base render is used as it is.
 """
 
 from dataclasses import dataclass
@@ -15,6 +15,10 @@ import torch.nn.functional as F
 
 @dataclass(frozen=True)
 class MatteLayerSettings:
+    # The matte's transition is narrowed to [low, high]: a soft matte otherwise carries background with the subject
+    # (a haze around it)
+    low: float = 0.3
+    high: float = 0.7
     # Matte values at or above this are the solid subject
     solid: float = 0.95
     # ... at or below this, background
@@ -59,19 +63,19 @@ def _erode(x: torch.Tensor, r: int) -> torch.Tensor:
 
 def matte_layer(
     color: torch.Tensor, delta: torch.Tensor, matte: torch.Tensor, settings: MatteLayerSettings
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Foreground layer along the subject's outline.
 
     color: (3, H, W) source frame in [0, 1]; delta: (h, w) per-eye shift in source pixels (the depth map);
     matte: (H, W) subject alpha.
-    Returns the layer (4, H, W): premultiplied color and alpha; its per-eye shift (H, W) in source pixels; and the
-    source pixels (1, H, W) that the layer replaces, which the base render should show as background.
+    Returns the layer (4, H, W): premultiplied color and alpha, and its per-eye shift (H, W) in source pixels.
     """
     H, W = color.shape[-2:]
     h, w = delta.shape
     s = W / 2048
     c = color[None].float()
-    a = matte[None, None].float().clamp(0, 1)
+    t = ((matte[None, None].float() - settings.low) / (settings.high - settings.low)).clamp(0, 1)
+    a = t * t * (3 - 2 * t)
     solid = (a >= settings.solid).float()
 
     # Coverage: 1 on the soft part, fading out inside the solid subject, where the base render is used
@@ -100,9 +104,7 @@ def matte_layer(
     coverage = coverage * (F.interpolate(reach, size=(H, W), mode="bilinear", align_corners=False) > 0.5).float()
 
     layer = torch.cat([fg_premul, a], dim=1) * coverage
-    replaced = ((a > settings.clear) & (a < settings.solid) & (coverage > 0)).float()
-    replaced = F.max_pool2d(replaced, 5, stride=1, padding=2)
-    return layer[0], d_fg[0, 0], replaced[0]
+    return layer[0], d_fg[0, 0]
 
 
 def forward_warp(layer: torch.Tensor, delta: torch.Tensor, sign: float) -> torch.Tensor:
