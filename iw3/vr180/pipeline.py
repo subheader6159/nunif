@@ -10,6 +10,7 @@ from os import path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from torchvision.transforms import functional as TF
 
@@ -32,6 +33,7 @@ from .plate import (
     PlateSamples,
     PlateSettings,
     SeenBackground,
+    align_background,
     build_plate,
     layer_view,
     load_lama,
@@ -57,10 +59,14 @@ from .surround import (
     Surround,
     SurroundSettings,
     aligned_median,
+    box_blur,
     build_surrounds,
+    dilate,
     erp360_canvas,
+    push_pull_fill,
     ray_cosine,
     remove_subject,
+    salient_mask,
 )
 from .tilt import pitch_from_histogram
 
@@ -541,9 +547,12 @@ def surround_canvas_video(
     width: int,
     stop_event: threading.Event | None = None,
     tqdm_fn: Any = None,
+    picture: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, float, float]:
     """Like surround_canvas_image, for a video from a static camera. The frame is the median of sampled frames.
-    The display FOV is the one process_video uses with the same options (single shot)."""
+    The display FOV and pitch are the ones process_video uses with the same options (single shot).
+    picture: (3, H, W) the scene of the video without the people in it. Aligned to the video's view, it takes the place
+    of the people on the canvas."""
     settings = options.surround or SurroundSettings()
     options = replace(options, surround=settings, scene_detect=False)
     fps = get_output_fps(input_path, options.max_fps)
@@ -557,8 +566,22 @@ def surround_canvas_video(
     step = max(len(picked) / max(settings.plate_frames, 1), 1.0)
     picked = [picked[int(i * step)] for i in range(min(len(picked), max(settings.plate_frames, 1)))]
     plate = aligned_median(picked, estimator.device)
-    if settings.remove_subject:
-        plate = remove_subject(plate, estimator, settings)
+    mask = salient_mask(plate, estimator, settings) if (settings.remove_subject or picture is not None) else None
+    if mask is not None and picture is not None:
+        background = F.interpolate(mask[None], size=(256, 256), mode="area")[0, 0] < 0.01
+        aligned, error = align_background(picture, plate, background, estimator.device)
+        if error <= options.plate.max_picture_error:
+            # Everything the empty scene does not have: the people the subject mask missed, too
+            other = ((plate - aligned).abs().mean(dim=0, keepdim=True) > 0.1).float()
+            other = box_blur(dilate(other, max(round(settings.subject_margin * plate.shape[-1]), 1)), 4).clamp(0, 1)
+            plate = torch.lerp(plate, aligned, torch.maximum(mask, other))
+            mask = None
+        else:
+            print(
+                f"{input_path}: the background picture does not fit the video (difference {error:.3f})", file=sys.stderr
+            )
+    if mask is not None and settings.remove_subject:
+        plate = push_pull_fill(plate, mask)
     return erp360_canvas(plate, plan.display_fov, width, pitch=plan.pitch), plan.display_fov, plan.pitch
 
 

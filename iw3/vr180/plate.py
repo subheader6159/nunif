@@ -343,7 +343,7 @@ def align_background(
     by what the video shows of the background.
 
     reference: (3, Hp, Wp) in [0, 1], what the video shows; background: (h, w) bool, where that is background
-    Returns the picture (3, Hp, Wp) and the mean color difference (0-1) to the reference on the background: large
+    Returns the picture (3, Hp, Wp) and the median color difference (0-1) to the reference on the background: large
     when the picture is not of this view."""
     settings = settings or AlignSettings()
     reference = reference.to(device).float()
@@ -384,8 +384,10 @@ def align_background(
     warped = F.grid_sample(picture[None], g, mode="bicubic", align_corners=True, padding_mode="border")[0]
     # The video's lighting, cell by cell, continued into what the video does not show
     warped = (warped * _cell_gain(reference, warped, known, settings.light_cell, settings.max_gain)).clamp(0, 1)
-    mismatch = float(((warped - reference).abs().mean(dim=0, keepdim=True) * known).sum() / known.sum())
-    return warped, mismatch
+    # Median: what the video shows in front of the background in places (people at the edge of the background mask)
+    # does not count
+    diff = (warped - reference).abs().mean(dim=0)[known[0] > 0.5]
+    return warped, float(diff.median())
 
 
 def picture_layer(

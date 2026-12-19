@@ -322,16 +322,22 @@ def push_pull_fill(img: torch.Tensor, hole: torch.Tensor) -> torch.Tensor:
     return torch.lerp(img, filled, hole)
 
 
-def remove_subject(plate: torch.Tensor, estimator: DepthEstimator, settings: SurroundSettings) -> torch.Tensor:
-    """Replace the salient subject of the plate (3, h, w) with a blurred continuation of its surroundings."""
+def salient_mask(plate: torch.Tensor, estimator: DepthEstimator, settings: SurroundSettings) -> torch.Tensor | None:
+    """Soft mask (1, h, w) of the salient subject of the plate (3, h, w), with a margin. None: no subject."""
     invd = estimator.infer_image(plate)
     saliency = estimator.subject_model.saliency(plate, invd)
     mask = (saliency > estimator.analysis.saliency_threshold).float()
     if float(mask.mean()) < estimator.analysis.min_salient_fraction:
-        return plate
+        return None
     mask = F.interpolate(mask[None, None], size=plate.shape[-2:], mode="bilinear", align_corners=False)[0]
     mask = dilate((mask > 0.5).float(), max(round(settings.subject_margin * plate.shape[-1]), 1))
-    return push_pull_fill(plate, box_blur(mask, 4).clamp(0, 1))
+    return box_blur(mask, 4).clamp(0, 1)
+
+
+def remove_subject(plate: torch.Tensor, estimator: DepthEstimator, settings: SurroundSettings) -> torch.Tensor:
+    """Replace the salient subject of the plate (3, h, w) with a blurred continuation of its surroundings."""
+    mask = salient_mask(plate, estimator, settings)
+    return plate if mask is None else push_pull_fill(plate, mask)
 
 
 def aligned_median(frames: list[torch.Tensor], device: torch.device) -> torch.Tensor:
