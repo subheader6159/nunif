@@ -22,7 +22,7 @@ from ..dilation import dilate_edge, edge_dilation_is_enabled
 from ..hub_dir import HUB_MODEL_DIR
 from .depth import DepthEstimator, FrameStats, hfov_from_focal
 from .inpaint import DEFAULT_INPAINT_MODEL, REFERENCE_MODELS, EyeInpainter
-from .layers import MatteLayerSettings, composite, matte_layer
+from .layers import MatteLayerSettings, composite, forward_warp, matte_layer
 from .matting import SubjectMatting, subject_mask
 from .render import (
     EyePair,
@@ -229,9 +229,9 @@ class FrameRenderer:
         pair = EyePair(left=left, right=right, sg=sg)
         if layer is not None:
             fg, delta_fg, _ = layer
-            depth_fg = (delta_fg / max_shift).clamp(0, 1)
-            pair.left_fg, _ = render_eye(fg, self.warper.fields(depth_fg, divergence, -1.0), geom)
-            pair.right_fg, _ = render_eye(fg, self.warper.fields(depth_fg, divergence, 1.0), geom)
+            no_shift = shift_fields(torch.zeros_like(delta), 1.0, W)
+            pair.left_fg, _ = render_eye(forward_warp(fg, delta_fg, -1.0), no_shift, geom)
+            pair.right_fg, _ = render_eye(forward_warp(fg, delta_fg, 1.0), no_shift, geom)
             if not self.options.inpaint:
                 pair.left, pair.right = composite(pair.left, pair.left_fg), composite(pair.right, pair.right_fg)
                 pair.left_fg = pair.right_fg = None
