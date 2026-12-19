@@ -1,4 +1,5 @@
 import bisect
+import gc
 import math
 import os
 import sys
@@ -794,6 +795,10 @@ class ShotPlates:
                 subject = math.exp(log_subject[len(log_subject) // 2])
                 with torch.inference_mode():
                     self.plate = build_plate(seen, subject, self.device, self.settings, self.lama, self.picture)
+                # What building the plate used is needed by the inpainting model
+                gc.collect()
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
                 self.count += self.plate is not None
         return self.plate
 
