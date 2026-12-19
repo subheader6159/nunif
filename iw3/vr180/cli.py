@@ -185,7 +185,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--soft-edges",
         action="store_true",
         help="render the subject's soft edges (hair, motion blur) as a separate foreground layer, from an alpha matte "
-        "of the subject (MatAnyone 2, non-commercial license)",
+        "of the subject (MatAnyone 2)",
     )
     g.add_argument(
         "--inpaint-model",
