@@ -182,6 +182,11 @@ def create_parser() -> argparse.ArgumentParser:
     g = parser.add_argument_group("holes and inpainting")
     g.add_argument("--no-inpaint", action="store_true", help="disable disocclusion inpainting")
     g.add_argument(
+        "--no-stabilize-depth",
+        action="store_true",
+        help="do not smooth the depth over time along the picture's motion (against shimmering edges in video)",
+    )
+    g.add_argument(
         "--soft-edges",
         action="store_true",
         help="render the subject's soft edges (hair, motion blur) as a separate foreground layer, from an alpha matte "
@@ -486,6 +491,7 @@ def build_options(args: argparse.Namespace) -> tuple["RenderOptions", "AnalysisS
         inpaint=not args.no_inpaint,
         inpaint_model=args.inpaint_model,
         soft_edges=args.soft_edges,
+        stabilize_depth=not args.no_stabilize_depth,
         holes=HoleSettings(
             span=args.hole_span,
             stretch=args.hole_stretch,

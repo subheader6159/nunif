@@ -341,6 +341,27 @@ def test_vr180_matte_layer() -> None:
     assert float(out[0, 0, 7]) == 1.0 and float(out[0, 0, 10]) == 0.0
 
 
+def test_vr180_depth_stabilizer() -> None:
+    from iw3.vr180.stabilize import DepthStabilizer
+
+    # A static picture with a depth estimate that jitters from frame to frame: the jitter is reduced
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    stabilizer = DepthStabilizer(device)
+    color = make_plane_texture(128, 128, device)
+    g = torch.Generator(device="cpu").manual_seed(0)
+    raw, out = [], []
+    for _ in range(12):
+        invd = 1.0 + 0.05 * torch.randn((64, 64), generator=g)
+        raw.append(invd)
+        out.append(stabilizer(color, invd.to(device)).cpu())
+    raw_jitter = torch.stack(raw[6:]).std(dim=0).mean()
+    out_jitter = torch.stack(out[6:]).std(dim=0).mean()
+    assert float(out_jitter) < 0.6 * float(raw_jitter)
+    # After a reset, the estimate is returned as it is
+    stabilizer.reset()
+    assert torch.equal(stabilizer(color, raw[0].to(device)).cpu(), raw[0])
+
+
 def test_vr180_surround_projection_round_trip() -> None:
     from iw3.vr180.surround import panorama_to_view, rotation, view_to_panorama
 

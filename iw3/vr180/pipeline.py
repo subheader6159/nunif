@@ -37,6 +37,7 @@ from .render import (
     render_mask,
     shift_fields,
 )
+from .stabilize import DepthStabilizer
 from .stereo import ShotMapping, StereoSettings, disparity_pixels, make_shot_mapping
 from .surround import (
     ShotInput,
@@ -76,6 +77,8 @@ class RenderOptions:
     # Render the subject's soft edges (hair, motion blur) as a separate foreground layer over the inpainted
     # background, from an alpha matte of the subject (MatAnyone 2)
     soft_edges: bool = False
+    # Smooth the depth over time along the picture's motion (optical flow), against shimmering edges in video
+    stabilize_depth: bool = True
     holes: HoleSettings = field(default_factory=HoleSettings)
     inpaint_overlap_frames: int = 3
     inpaint_blend_size: int = 7
@@ -144,6 +147,10 @@ class FrameRenderer:
         self.warper = MLBWWarper(options.stereo_model, device)
         self.depth_limit = DepthLimitReport()
         self.matting: SubjectMatting | None = None
+        self.stabilizer: DepthStabilizer | None = None
+        if options.stabilize_depth:
+            with TorchHubDir(HUB_MODEL_DIR):
+                self.stabilizer = DepthStabilizer(device)
         if options.soft_edges:
             with TorchHubDir(HUB_MODEL_DIR):
                 self.matting = SubjectMatting(device)
@@ -176,6 +183,10 @@ class FrameRenderer:
             edge_feather=surround.blend if surround is not None else self.options.edge_feather,
         )
         ipd = self.options.settings.ipd
+        if self.stabilizer is not None:
+            if new_shot:
+                self.stabilizer.reset()
+            invd = self.stabilizer(color, invd)
         p = invd.float() / src_focal
         q_max = mapping.q_limit if q_max is None else min(q_max, mapping.q_limit)
         if surround is None:
