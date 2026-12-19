@@ -27,6 +27,10 @@ STEREO_MODELS = ("mlbw_l2", "mlbw_l4")
 class HoleSettings:
     # Adjacent source pixels farther apart than this after warping (in depth-map pixels) leave a hole between them
     span: float = 1.5
+    # Adjacent source pixels landing farther apart than this (in depth-map pixels) are stretched: they do not count as
+    # covering the pixels between them, and source pixels stretched on both sides do not count at all. These are the
+    # pixels of a depth edge, which the stereo model smears across the disocclusion. Large values: off
+    stretch: float = 1.25
     # Holes narrower than this (in depth-map pixels) are ignored. Thin structures such as hair strands leave
     # many small holes that the stereo model fills well, and inpainting them would erase the strands
     min_width: int = 5
@@ -201,7 +205,9 @@ def hole_mask(delta: torch.Tensor, sign: float, settings: HoleSettings) -> torch
     """Disocclusion mask of one eye in eye-image space.
 
     delta: (h, w) per-eye shift in depth-map pixels; content moves by -sign * delta.
-    Returns (h, w), 1 where no source pixel lands.
+    Returns (h, w), 1 where no source pixel lands, or where only stretched source lands (settings.stretch): at a
+    depth edge, the depth map ramps over a few pixels, and the pixels on the ramp (a blend of foreground and
+    background) are spread across the disocclusion. They would otherwise break it into gaps narrower than min_width.
     """
     h, w = delta.shape
     device = delta.device
@@ -209,12 +215,17 @@ def hole_mask(delta: torch.Tensor, sign: float, settings: HoleSettings) -> torch
     row_base = (torch.arange(h, device=device) * w).view(h, 1)
     covered = torch.zeros((h * w,), device=device, dtype=torch.bool)
 
+    t0, t1 = t[:, :-1], t[:, 1:]
+    gap = t1 - t0
+    stretched = gap > settings.stretch
+    # Source pixels with stretched neighbors on both sides are on a depth ramp and do not count as coverage
+    no = torch.zeros((h, 1), device=device, dtype=torch.bool)
+    on_ramp = torch.cat([no, stretched], dim=1) & torch.cat([stretched, no], dim=1)
     j = torch.round(t).long()
-    ok = (j >= 0) & (j < w)
+    ok = (j >= 0) & (j < w) & ~on_ramp
     covered[(row_base + j.clamp(0, w - 1))[ok]] = True
 
-    t0, t1 = t[:, :-1], t[:, 1:]
-    continuous = (t1 - t0).abs() <= settings.span
+    continuous = (gap.abs() <= settings.span) & ~stretched
     lo, hi = torch.minimum(t0, t1), torch.maximum(t0, t1)
     start = torch.ceil(lo)
     for k in range(math.ceil(settings.span) + 1):

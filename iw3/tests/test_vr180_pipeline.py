@@ -197,6 +197,18 @@ def test_vr180_hole_mask() -> None:
     assert torch.equal(left, expected_left)
 
 
+def test_vr180_hole_mask_depth_ramp() -> None:
+    # A soft depth edge: delta ramps from 10 to 0 over 5 px. The ramp pixels land spread over the disocclusion,
+    # 2.5 px apart; they would split it into gaps narrower than min_width. With stretch, the whole span is a hole
+    delta = torch.zeros((4, 100))
+    delta[:, :50] = 10.0
+    delta[:, 50:55] = torch.tensor([8.0, 6.0, 4.0, 2.0, 0.0])
+    ramp = hole_mask(delta, 1.0, HoleSettings())[0]
+    assert ramp[42:54].sum() >= 10
+    off = hole_mask(delta, 1.0, HoleSettings(stretch=100.0))[0]
+    assert off.sum() == 0
+
+
 # M2SVid (5 GB, large GPU) is covered by test_vr180_m2svid_tiles with a stand-in model
 @pytest.mark.parametrize("model", [name for name in INPAINT_MODELS if name not in REFERENCE_MODELS])
 @pytest.mark.parametrize("video", [False, True])

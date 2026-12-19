@@ -198,6 +198,13 @@ def create_parser() -> argparse.ArgumentParser:
         help="adjacent pixels farther apart than this after warping (depth map pixels) leave a hole",
     )
     g.add_argument(
+        "--hole-stretch",
+        type=float,
+        default=H.stretch,
+        help="adjacent pixels landing farther apart than this (depth map pixels) are stretched: the pixels of a soft "
+        "depth edge, smeared across the disocclusion. they are inpainted too. large values: off",
+    )
+    g.add_argument(
         "--hole-min-width",
         type=int,
         default=H.min_width,
@@ -474,6 +481,7 @@ def build_options(args: argparse.Namespace) -> tuple["RenderOptions", "AnalysisS
         inpaint_model=args.inpaint_model,
         holes=HoleSettings(
             span=args.hole_span,
+            stretch=args.hole_stretch,
             min_width=args.hole_min_width,
             threshold=args.hole_threshold,
             dilation=args.hole_dilation,
