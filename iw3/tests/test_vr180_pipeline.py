@@ -560,6 +560,29 @@ def test_vr180_plate_hole_side() -> None:
     assert float(lighting_gain(plate * 2, plate, weight, 1.25).max()) <= 1.25
 
 
+def test_vr180_align_background() -> None:
+    from iw3.vr180.plate import align_background
+
+    def texture(seed: int) -> torch.Tensor:
+        g = torch.Generator().manual_seed(seed)
+        x = F.interpolate(torch.rand((1, 3, 24, 24), generator=g), size=(256, 256), mode="bicubic")[0]
+        return (0.25 + 0.5 * x).clamp(0, 1)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    reference = texture(1)
+    background = torch.ones((64, 64), dtype=torch.bool)
+    background[16:48, 24:40] = False
+    # The same view, a little off and brighter
+    picture = torch.roll(reference, shifts=(4, -6), dims=(1, 2)) * 1.3
+    aligned, error = align_background(picture.clamp(0, 1), reference, background, device)
+    assert error < 0.02
+    inner = (slice(None), slice(16, 240), slice(16, 240))
+    assert float((aligned.cpu() - reference)[inner].abs().mean()) < 0.03
+    # Another view
+    _, error = align_background(texture(7), reference, background, device)
+    assert error > 0.04
+
+
 def test_vr180_foreground_matte() -> None:
     from iw3.vr180.plate import foreground_matte
 

@@ -16,6 +16,7 @@ import hashlib
 import math
 import os
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from os import path
@@ -85,6 +86,9 @@ class PlateSettings:
     hysteresis: float = 0.3
     # The plate takes on the lighting of the frame around a hole: its brightness changes by up to this factor
     max_gain: float = 1.25
+    # A picture of the scene without the people is used when, aligned to the video, it differs from the background the
+    # video shows by at most this much (mean, 0-1)
+    max_picture_error: float = 0.04
 
 
 @dataclass
@@ -285,14 +289,144 @@ def cleared_layer(
     return PlateLayer(color=color, invd=invd, valid=1 - core)
 
 
+@dataclass(frozen=True)
+class AlignSettings:
+    # Long side of the images the optical flow is computed at
+    flow_size: int = 768
+    # Forward-backward flow difference (pixels at flow_size) up to which the flow is trusted
+    max_flow_error: float = 1.5
+    # Size (plate pixels) of the cells over which the lighting of the image is matched to the video's
+    light_cell: int = 32
+    max_gain: float = 3.0
+    # Mean color difference (0-1) to the background the video shows above which the image does not fit
+    max_error: float = 0.06
+
+
+def _load_raft(device: torch.device) -> torch.nn.Module:
+    from torchvision.models.optical_flow import Raft_Large_Weights, raft_large
+
+    return raft_large(weights=Raft_Large_Weights.DEFAULT).to(device).eval()
+
+
+def _fit_aspect(image: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+    """image (3, H, W) center-cropped to the aspect ratio of size (h, w) and resized to it."""
+    H, W = image.shape[-2:]
+    h, w = size
+    if H * w > W * h:
+        ch = round(W * h / w)
+        image = image[:, (H - ch) // 2 : (H - ch) // 2 + ch]
+    elif H * w < W * h:
+        cw = round(H * w / h)
+        image = image[:, :, (W - cw) // 2 : (W - cw) // 2 + cw]
+    return F.interpolate(image[None].float(), size=size, mode="bicubic", antialias=True, align_corners=False)[0]
+
+
+def _cell_gain(
+    target: torch.Tensor, source: torch.Tensor, known: torch.Tensor, cell: int, limit: float
+) -> torch.Tensor:
+    """Factor (3, h, w) from source to target (both (3, h, w)) over cells where known (1, h, w), continued smoothly."""
+    h, w = target.shape[-2:]
+    wd = F.avg_pool2d(known[None], cell, ceil_mode=True)[0]
+    td = F.avg_pool2d((target * known)[None], cell, ceil_mode=True)[0]
+    sd = F.avg_pool2d((source * known)[None], cell, ceil_mode=True)[0]
+    ok = wd > 0.5
+    gain = torch.where(ok, (td + 0.01 * wd) / (sd + 0.01 * wd).clamp(min=1e-6), 1.0).clamp(1 / limit, limit)
+    gain = push_pull_fill(gain, (~ok).float())
+    return F.interpolate(gain[None], size=(h, w), mode="bilinear", align_corners=False)[0]
+
+
+@torch.inference_mode()
+def align_background(
+    image: torch.Tensor,
+    reference: torch.Tensor,
+    background: torch.Tensor,
+    device: torch.device,
+    settings: AlignSettings | None = None,
+) -> tuple[torch.Tensor, float]:
+    """A picture of the scene without the people in it (3, H, W) in [0, 1], aligned to the video's view and lighting
+    by what the video shows of the background.
+
+    reference: (3, Hp, Wp) in [0, 1], what the video shows; background: (h, w) bool, where that is background
+    Returns the picture (3, Hp, Wp) and the mean color difference (0-1) to the reference on the background: large
+    when the picture is not of this view."""
+    settings = settings or AlignSettings()
+    reference = reference.to(device).float()
+    Hp, Wp = reference.shape[-2:]
+    picture = _fit_aspect(image.to(device), (Hp, Wp)).clamp(0, 1)
+    known = F.interpolate(background.to(device).float()[None, None], size=(Hp, Wp), mode="nearest")[0]
+    if float(known.mean()) < 0.02:
+        return picture, float("inf")
+    # Same brightness for the flow
+    gain = _cell_gain(reference, picture, known, max(Hp, Wp) // 4, settings.max_gain)
+    scale = settings.flow_size / max(Hp, Wp)
+    fh, fw = (max(round(v * scale / 8) * 8, 128) for v in (Hp, Wp))
+
+    def small(x: torch.Tensor) -> torch.Tensor:
+        return F.interpolate(x[None], size=(fh, fw), mode="area").clamp(0, 1) * 2 - 1
+
+    raft = _load_raft(device)
+    a, b = small(reference), small(picture * gain)
+    flow = raft(a, b)[-1]  # video -> picture
+    back = raft(b, a)[-1]
+    del raft
+    gy, gx = torch.meshgrid(torch.arange(fh, device=device), torch.arange(fw, device=device), indexing="ij")
+
+    def grid(f: torch.Tensor) -> torch.Tensor:
+        return torch.stack([(gx + f[0, 0]) / (fw - 1) * 2 - 1, (gy + f[0, 1]) / (fh - 1) * 2 - 1], dim=-1)[None]
+
+    error = (flow + F.grid_sample(back, grid(flow), align_corners=True, padding_mode="border")).norm(dim=1)
+    known_s = F.interpolate(known[None], size=(fh, fw), mode="area")[0] > 0.99
+    trusted = known_s & (error < settings.max_flow_error)
+    if float(trusted.float().mean()) < 0.01:
+        return picture, float("inf")
+    # Behind the people, the flow goes on smoothly from the background around them
+    flow = push_pull_fill(flow[0], (~trusted).float())[None]
+    flow = F.interpolate(flow, size=(Hp, Wp), mode="bilinear", align_corners=False)
+    flow = flow * torch.tensor([Wp / fw, Hp / fh], device=device).view(1, 2, 1, 1)
+    gy, gx = torch.meshgrid(torch.arange(Hp, device=device), torch.arange(Wp, device=device), indexing="ij")
+    g = torch.stack([(gx + flow[0, 0]) / (Wp - 1) * 2 - 1, (gy + flow[0, 1]) / (Hp - 1) * 2 - 1], dim=-1)[None]
+    warped = F.grid_sample(picture[None], g, mode="bicubic", align_corners=True, padding_mode="border")[0]
+    # The video's lighting, cell by cell, continued into what the video does not show
+    warped = (warped * _cell_gain(reference, warped, known, settings.light_cell, settings.max_gain)).clamp(0, 1)
+    mismatch = float(((warped - reference).abs().mean(dim=0, keepdim=True) * known).sum() / known.sum())
+    return warped, mismatch
+
+
+def picture_layer(
+    seen: PlateLayer,
+    known: torch.Tensor,
+    level: float,
+    picture: torch.Tensor,
+    device: torch.device,
+    max_error: float,
+) -> PlateLayer | None:
+    """Like cleared_layer, with what the video does not show taken from a picture of the scene without the people
+    (3, H, W). None: the picture is not of the video's view."""
+    background = known & (seen.invd <= level)
+    aligned, error = align_background(picture, seen.color, background, device)
+    if not error <= max_error:
+        print(f"iw3.vr180: the background picture does not fit the video (difference {error:.3f})", file=sys.stderr)
+        return None
+    remove = (~known | (seen.invd > level)).float()
+    size = seen.color.shape[-2:]
+    remove_p = (F.interpolate(remove[None, None], size=size, mode="bilinear", align_corners=False)[0] > 0.01).float()
+    # What is left off in color against the background around it is taken out, as for the fill of the image model
+    aligned = aligned + push_pull_fill(seen.color.float() - aligned, remove_p) * remove_p
+    color = torch.lerp(seen.color.float(), aligned.clamp(0, 1), remove_p)
+    invd = push_pull_fill(seen.invd[None], remove[None])[0]
+    return PlateLayer(color=color, invd=invd, valid=torch.ones_like(invd))
+
+
 def build_plate(
     seen: SeenBackground,
     subject: float,
     device: torch.device,
     settings: PlateSettings,
     lama: Any = None,
+    picture: torch.Tensor | None = None,
 ) -> BackgroundPlate | None:
     """subject: focal-normalized inverse depth of the shot's subject. lama: see load_lama (None: seen layer only).
+    picture: (3, H, W) the scene without the people, for what the video never shows (else LaMa fills it).
     None: the shot shows no background behind the subject."""
     observed, stable = seen.observed.to(device), seen.stable.to(device)
     invd = seen.invd.to(device).float()
@@ -301,12 +435,15 @@ def build_plate(
         return None
     first = PlateLayer(color=seen.color.to(device).float() / 255, invd=invd, valid=stable.float())
     layers = [first]
-    if lama is not None:
-        # Halfway (in log depth) between the subject and the background behind it
-        level = math.sqrt(subject * float(invd[behind].median()))
+    # Halfway (in log depth) between the subject and the background behind it
+    level = math.sqrt(subject * float(invd[behind].median()))
+    cleared = None
+    if picture is not None:
+        cleared = picture_layer(first, observed, level, picture, device, settings.max_picture_error)
+    if cleared is None and lama is not None:
         cleared = cleared_layer(first, observed, level, lama, settings)
-        if cleared is not None:
-            layers.append(cleared)
+    if cleared is not None:
+        layers.append(cleared)
     # Stored at the frame size, so that the plate is rendered with the frame's geometry
     for layer in layers:
         if tuple(layer.color.shape[-2:]) != seen.source_size:

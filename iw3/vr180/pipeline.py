@@ -96,6 +96,8 @@ class RenderOptions:
     # Video from a static camera: build the background behind the moving foreground once per shot and fill
     # disocclusions from it; the inpainting model only fills what the plate does not have (see plate.py)
     background_plate: bool = False
+    # (3, H, W) the scene of the video without the people in it, for the plate: the background the video never shows
+    background_picture: torch.Tensor | None = None
     plate: PlateSettings = field(default_factory=PlateSettings)
     holes: HoleSettings = field(default_factory=HoleSettings)
     inpaint_overlap_frames: int = 3
@@ -765,9 +767,15 @@ class ShotPlates:
     """The background plate of the shot that is being rendered. It is built when the shot starts."""
 
     def __init__(
-        self, backgrounds: dict[int, SeenBackground], plan: VideoPlan, settings: PlateSettings, device: torch.device
+        self,
+        backgrounds: dict[int, SeenBackground],
+        plan: VideoPlan,
+        settings: PlateSettings,
+        device: torch.device,
+        picture: torch.Tensor | None = None,
     ):
         self.backgrounds = backgrounds
+        self.picture = picture
         self.plan = plan
         self.settings = settings
         self.device = device
@@ -785,7 +793,7 @@ class ShotPlates:
                 log_subject = sorted(self.plan.shots[shot].log_subject)
                 subject = math.exp(log_subject[len(log_subject) // 2])
                 with torch.inference_mode():
-                    self.plate = build_plate(seen, subject, self.device, self.settings, self.lama)
+                    self.plate = build_plate(seen, subject, self.device, self.settings, self.lama, self.picture)
                 self.count += self.plate is not None
         return self.plate
 
@@ -949,7 +957,11 @@ def process_video(
     if not stats:
         raise RuntimeError(f"{input_path}: no frames decoded")
     plan = build_plan(stats, frame_count, fps, options)
-    plates = ShotPlates(backgrounds, plan, options.plate, estimator.device) if backgrounds else None
+    plates = (
+        ShotPlates(backgrounds, plan, options.plate, estimator.device, options.background_picture)
+        if backgrounds
+        else None
+    )
     surrounds = None
     if options.surround is not None and plate_frames:
         settings = surround_settings(options.surround, output_path)

@@ -200,6 +200,12 @@ def create_parser() -> argparse.ArgumentParser:
         "for video from a static camera",
     )
     g.add_argument(
+        "--background-picture",
+        type=str,
+        help="picture of the video's scene from the same view without the people in it, for --background-plate: "
+        "the background the video never shows is taken from it",
+    )
+    g.add_argument(
         "--inpaint-model",
         type=str,
         default=R.inpaint_model,
@@ -530,6 +536,7 @@ def build_options(args: argparse.Namespace) -> tuple["RenderOptions", "AnalysisS
         end_time=args.end_time,
         surround=surround,
         surround_panorama=load_panorama(args.surround_panorama) if args.surround_panorama else None,
+        background_picture=load_panorama(args.background_picture) if args.background_picture else None,
     )
     analysis = AnalysisSettings(
         near_quantile=args.near_quantile,
