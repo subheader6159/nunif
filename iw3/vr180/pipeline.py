@@ -280,11 +280,27 @@ class FrameRenderer:
                 if new_shot:
                     fill_left.reset()
                     fill_right.reset()
+                # The plate also fills the gaps that are too narrow for the inpainting model
+                gaps = replace(self.options.holes, min_width=1)
                 pair.left, pair.left_hole = fill_left(
-                    pair.left, color, hole_left, pair.left_hole, delta, fields_left, views_left, geom
+                    pair.left,
+                    color,
+                    hole_mask(delta_depth, -1.0, gaps),
+                    pair.left_hole,
+                    delta,
+                    fields_left,
+                    views_left,
+                    geom,
                 )
                 pair.right, pair.right_hole = fill_right(
-                    pair.right, color, hole_right, pair.right_hole, delta, fields_right, views_right, geom
+                    pair.right,
+                    color,
+                    hole_mask(delta_depth, 1.0, gaps),
+                    pair.right_hole,
+                    delta,
+                    fields_right,
+                    views_right,
+                    geom,
                 )
             if self.options.inpaint_model in REFERENCE_MODELS:
                 pair.center, _ = render_eye(color, shift_fields(torch.zeros_like(delta), 1.0, W), geom)
