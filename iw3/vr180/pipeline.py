@@ -86,6 +86,9 @@ class RenderOptions:
     # depth map when auto_pitch is set (see tilt.py)
     pitch: float = 0.0
     auto_pitch: bool = True
+    # A camera that looks down so far that the bottom of the picture is past straight down, where VR180 has nothing:
+    # the scene (picture and surround) is turned up until the picture fits
+    fit_pitch: bool = True
     fov_min: float = 60.0
     fov_max: float = 90.0
     stereo_model: str = "mlbw_l2"
@@ -411,6 +414,16 @@ def shot_pitch(stats: list[FrameStats], options: RenderOptions) -> float:
     return 0.0 if pitch is None else round(pitch, 1)
 
 
+def view_pitch(pitch: float, fov: float, height: int, width: int, options: RenderOptions) -> float:
+    """The tilt at which the picture is shown: the camera's, turned toward the horizon until the picture (height,
+    width) shown at the horizontal `fov` ends at straight down (or up) at most."""
+    if not options.fit_pitch:
+        return pitch
+    half = math.degrees(math.atan(height / width * math.tan(math.radians(fov) / 2)))
+    limit = max(90.0 - half, 0.0)
+    return max(min(pitch, limit), -limit)
+
+
 def image_mapping(
     x: torch.Tensor, estimator: DepthEstimator, options: RenderOptions
 ) -> tuple[torch.Tensor, FrameStats, float, ShotMapping]:
@@ -441,6 +454,7 @@ def convert_image(
         x = AutoCrop.from_image(x, mode="black").crop(x)
     invd, stats, fov, mapping = image_mapping(x, estimator, options)
     pitch = shot_pitch([stats], options)
+    shown_pitch = view_pitch(pitch, fov, x.shape[-2], x.shape[-1], options)
     eye_size = options.eye_size or options.eye_size_low_fps
     surrounds = None
     if options.surround is not None:
@@ -458,11 +472,12 @@ def convert_image(
             eye_size,
             cache_name=cache_name,
             external=options.surround_panorama,
-            pitch=pitch,
+            pitch=shown_pitch,
+            lift=pitch - shown_pitch,
         )
     q_max = float(mapping(torch.tensor([stats.near / stats.focal]))[0]) / options.settings.hard_limit_ratio
     limited_frames = renderer.depth_limit.limited_frames
-    pair = renderer.render(x, invd, mapping, stats.focal, fov, eye_size, q_max=q_max, pitch=pitch)
+    pair = renderer.render(x, invd, mapping, stats.focal, fov, eye_size, q_max=q_max, pitch=shown_pitch)
     depth_limited = renderer.depth_limit.limited_frames > limited_frames
     inpainter = renderer.create_inpainter(video=False)
     if inpainter is not None:
@@ -472,6 +487,7 @@ def convert_image(
         "source_hfov": hfov_from_focal(stats.focal),
         "display_fov": fov,
         "pitch": pitch,
+        "view_pitch": shown_pitch,
         "magnification": stats.focal / display_focal(fov),
         "subject_distance": stats.focal / stats.subject,
         "nearest_distance": stats.focal / max(stats.near, 1e-6),
@@ -560,8 +576,9 @@ class VideoPlan:
     display_fov: float
     shots: dict[int, ShotSamples]
     smooth_frames: float
-    # Camera tilt in degrees, > 0 looking down
+    # Camera tilt in degrees, > 0 looking down, and the tilt the picture is shown at (see view_pitch)
     pitch: float = 0.0
+    view_pitch: float = 0.0
 
     def frame_mapping(self, index: int, shot: int, settings: StereoSettings) -> tuple[ShotMapping, float]:
         if shot not in self.shots:
@@ -857,12 +874,18 @@ def make_codec_options(codec: str, options: RenderOptions, device: torch.device)
     }
 
 
-def source_width(input_path: str, vf: str) -> int:
-    """Width of the decoded frames, after the autocrop filter."""
+def source_size(input_path: str, vf: str) -> tuple[int, int]:
+    """(height, width) of the decoded frames, after the autocrop filter."""
     if vf.startswith("crop="):
         fields = dict(item.split("=") for item in vf[len("crop=") :].split(":"))
-        return int(fields["w"])
-    return int(VU.VideoMetadata.from_file(input_path).width)
+        return int(fields["h"]), int(fields["w"])
+    meta = VU.VideoMetadata.from_file(input_path)
+    return int(meta.height), int(meta.width)
+
+
+def source_width(input_path: str, vf: str) -> int:
+    """Width of the decoded frames, after the autocrop filter."""
+    return source_size(input_path, vf)[1]
 
 
 def select_video_codec(options: RenderOptions) -> str:
@@ -926,7 +949,7 @@ class RenderCallback:
                 q_max=self.q_max,
                 new_shot=new_shot,
                 plate=self.plates.get(shot) if self.plates is not None else None,
-                pitch=self.plan.pitch,
+                pitch=self.plan.view_pitch,
             )
             pair.shot = shot
             if surround is not None and self.options.surround is not None:
@@ -991,6 +1014,7 @@ def process_video(
     if not stats:
         raise RuntimeError(f"{input_path}: no frames decoded")
     plan = build_plan(stats, frame_count, fps, options)
+    plan.view_pitch = view_pitch(plan.pitch, plan.display_fov, *source_size(input_path, vf), options)
     plates = (
         ShotPlates(backgrounds, plan, options.plate, estimator.device, options.background_picture)
         if backgrounds
@@ -1018,7 +1042,8 @@ def process_video(
             eye_size=eye_size,
             cache_name=path.splitext(path.basename(input_path))[0],
             external=options.surround_panorama,
-            pitch=plan.pitch,
+            pitch=plan.view_pitch,
+            lift=plan.pitch - plan.view_pitch,
         )
     codec = select_video_codec(options)
     estimator.model.reset()
@@ -1061,6 +1086,7 @@ def process_video(
     return {
         "display_fov": plan.display_fov,
         "pitch": plan.pitch,
+        "view_pitch": plan.view_pitch,
         "shots": float(len(plan.shots)),
         "eye_size": float(eye_size),
         "depth_limited_frames": float(renderer.depth_limit.limited_frames),

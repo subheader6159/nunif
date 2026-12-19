@@ -265,6 +265,12 @@ def create_parser() -> argparse.ArgumentParser:
         help="do not measure the camera tilt from the depth map (floor, bed, table); use --pitch",
     )
     g.add_argument(
+        "--no-fit-pitch",
+        action="store_true",
+        help="show the picture at the camera's tilt even when its bottom is then past straight down, where VR180 cuts "
+        "it off. By default the scene is turned up until the picture fits",
+    )
+    g.add_argument(
         "--pitch",
         type=float,
         default=R.pitch,
@@ -511,6 +517,7 @@ def build_options(args: argparse.Namespace) -> tuple["RenderOptions", "AnalysisS
         fov=args.fov,
         pitch=args.pitch,
         auto_pitch=not args.no_auto_pitch,
+        fit_pitch=not args.no_fit_pitch,
         fov_min=args.fov_min,
         fov_max=args.fov_max,
         stereo_model=args.stereo_model,

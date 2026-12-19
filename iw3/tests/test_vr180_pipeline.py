@@ -1,6 +1,7 @@
 import math
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from typing import NamedTuple
 
 import av
@@ -661,6 +662,21 @@ def test_vr180_pitch() -> None:
     ys, xs = torch.nonzero(canvas[2] > 0.5, as_tuple=True)
     assert abs(float(ys.float().mean() + 0.5) / 360 * 180 - 90 - 40.0) < 1.0
     assert abs(float(xs.float().mean() + 0.5) / 720 * 360 - 180) < 1.0
+
+    # The canvas made at the camera's tilt, turned up by 30 degrees: the picture is 10 degrees below the horizon
+    from iw3.vr180.surround import panorama_front
+
+    front = panorama_front(canvas, 360, lift=30.0)
+    ys, xs = torch.nonzero(front[2] > 0.5, as_tuple=True)
+    assert abs(float(ys.float().mean() + 0.5) / 360 * 180 - 90 - 10.0) < 1.0
+
+    # A picture 90 degrees wide and tall, from a camera that looks down by 70 degrees, is shown 45 degrees down
+    from iw3.vr180.pipeline import RenderOptions, view_pitch
+
+    options = RenderOptions(settings=StereoSettings())
+    assert abs(view_pitch(70.0, 90.0, 100, 100, options) - 45.0) < 1e-6
+    assert view_pitch(30.0, 90.0, 100, 100, options) == 30.0
+    assert view_pitch(70.0, 90.0, 100, 100, replace(options, fit_pitch=False)) == 70.0
 
 
 def test_vr180_auto_pitch() -> None:

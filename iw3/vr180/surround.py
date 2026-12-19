@@ -187,8 +187,9 @@ def erp360_canvas(
     return torch.where(valid[None], sample, bg).clamp(0, 1)
 
 
-def panorama_front(img: torch.Tensor, size: int) -> torch.Tensor:
-    """Front hemisphere (3, size, size) of a 360x180 (2:1) or 180x180 (1:1) equirect panorama (3, H, W)."""
+def panorama_front(img: torch.Tensor, size: int, lift: float = 0.0) -> torch.Tensor:
+    """Front hemisphere (3, size, size) of a 360x180 (2:1) or 180x180 (1:1) equirect panorama (3, H, W), turned up by
+    `lift` degrees (what was that far below the horizon is straight ahead)."""
     h, w = img.shape[-2:]
     if abs(w - 2 * h) <= max(2, w // 100):
         span = math.pi
@@ -197,6 +198,10 @@ def panorama_front(img: torch.Tensor, size: int) -> torch.Tensor:
     else:
         raise ValueError(f"panorama must be 2:1 (360x180) or 1:1 (180x180) equirectangular, got {w}x{h}")
     lon, lat = equirect_lonlat(size, img.device)
+    if lift:
+        d = torch.einsum("ij,jhw->ihw", rotation(0.0, lift, img.device), equirect_dirs(size, img.device))
+        lon = torch.atan2(d[0], d[2])
+        lat = torch.atan2(d[1], torch.hypot(d[0], d[2]))
     grid = torch.stack([lon / span, lat / HALF_PI], dim=-1)[None]
     return F.grid_sample(img[None].float(), grid, mode="bilinear", padding_mode="border", align_corners=False)[0]
 
@@ -723,12 +728,13 @@ def build_surrounds(
     make_outpainter: Callable[[], OutpaintFn] | None = None,
     external: torch.Tensor | None = None,
     pitch: float = 0.0,
+    lift: float = 0.0,
 ) -> dict[int, Surround]:
     """Build the surround of each shot. `cache_name` identifies the input in cache file names.
 
     external: a finished 360x180 or 180x180 equirect panorama (3, H, W) with the frame straight ahead at
-    `display_fov`, `pitch` degrees below eye level, e.g. from a panorama outpainting model. When given, it is used
-    for every shot and nothing is outpainted here.
+    `display_fov`, `pitch` + `lift` degrees below eye level, e.g. from a panorama outpainting model. It is turned up
+    by `lift`. When given, it is used for every shot and nothing is outpainted here.
     """
     device = estimator.device
     plates = {shot: aligned_median(s.frames[: max(settings.plate_frames, 1)], device) for shot, s in shots.items()}
@@ -737,7 +743,7 @@ def build_surrounds(
     todo = []
     for shot, plate in plates.items():
         if external is not None:
-            pano = panorama_front(external.to(device), settings.panorama_size).clamp(0, 1)
+            pano = panorama_front(external.to(device), settings.panorama_size, lift).clamp(0, 1)
             if settings.paste_plate:
                 pano = paste_plate(pano, plate, display_fov, pitch)
             panoramas[shot] = (pano, torch.ones_like(pano[:1]))
