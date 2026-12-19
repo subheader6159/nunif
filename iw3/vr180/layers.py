@@ -4,7 +4,8 @@ A depth map has one depth per pixel, but at a soft edge a pixel is a blend of th
 with one depth, such pixels are either smeared across the disocclusion or, when it is inpainted, cut off. Here the
 subject's alpha matte (see matting.py) splits the pixels along the subject's outline into a foreground color with an
 alpha and a background color. The base render, made from the frame with the foreground part replaced by the
-background, is covered with the foreground layer, which moves with the subject's depth. Away from the outline the
+background, is covered with the foreground layer, warped by the same stereo model with the subject's depth extended
+over its soft edge. Away from the outline the
 frame is used as it is.
 """
 
@@ -69,7 +70,8 @@ def matte_layer(
 
     color: (3, H, W) source frame in [0, 1]; delta: (h, w) per-eye shift in source pixels (the depth map);
     matte: (H, W) subject alpha.
-    Returns the layer (4, H, W): premultiplied color and alpha; its per-eye shift (H, W) in source pixels; and the
+    Returns the layer (4, H, W): premultiplied color and alpha; its per-eye shift (h, w) in source pixels (the
+    depth map with the subject's depth extended over its soft edge, to warp the layer like the base render); and the
     frame for the base render (3, H, W), with the layer's part replaced by the estimated background, so that the
     subject's soft edge is not drawn a second time at the background's depth.
     """
@@ -101,37 +103,17 @@ def matte_layer(
     # Subject depth, extended from the solid subject over its soft edge
     solid_d = (F.interpolate(solid, size=(h, w), mode="area") > 0.5).float()
     r_d = max(round(settings.depth_radius * w / 512), 1)
-    d_fg, weight = _box_mean(delta[None, None].float(), solid_d, r_d)
+    d = delta[None, None].float()
+    # The subject's own depth where it is solid (so that the layer lines up with the base render), extended from the
+    # nearest solid pixels over the soft edge
+    d_fg = torch.where(solid_d > 0, d, _fill_mean(d, solid_d, 1))
+    _, weight = _box_mean(d, solid_d, r_d)
     reach = (weight > 1e-3).float()
-    d_fg = F.interpolate(d_fg, size=(H, W), mode="bilinear", align_corners=False)
     coverage = coverage * (F.interpolate(reach, size=(H, W), mode="bilinear", align_corners=False) > 0.5).float()
 
     layer = torch.cat([fg_premul, a], dim=1) * coverage
     base = (c - layer[:, :3] + layer[:, 3:4] * bg).clamp(0, 1)
     return layer[0], d_fg[0, 0], base[0]
-
-
-def forward_warp(layer: torch.Tensor, delta: torch.Tensor, sign: float) -> torch.Tensor:
-    """Horizontal forward warp (splatting) of a premultiplied layer.
-
-    layer: (C, H, W); delta: (H, W) per-eye shift in source pixels; content moves by -sign * delta, as in the
-    eye renders. Returns (C, H, W).
-    """
-    C, H, W = layer.shape
-    x = torch.arange(W, device=layer.device, dtype=torch.float32).expand(H, W) - sign * delta.float()
-    x0 = torch.floor(x)
-    frac = x - x0
-    row = (torch.arange(H, device=layer.device) * W).view(H, 1)
-    acc = torch.zeros((C + 1, H * W), device=layer.device)
-    values = torch.cat([layer.float(), torch.ones_like(layer[:1]).float()]).view(C + 1, -1)
-    active = layer[-1].reshape(-1) > 1e-3
-    for xi, wi in ((x0, 1 - frac), (x0 + 1, frac)):
-        valid = ((xi >= 0) & (xi < W)).view(-1) & active
-        index = (row + xi.long().clamp(0, W - 1)).view(-1)[valid]
-        acc.index_add_(1, index, values[:, valid] * wi.reshape(-1)[valid])
-    # Several pixels landing on one: average. Stretched (less than one): partial coverage
-    out = acc[:C] / acc[C:].clamp(min=1.0)
-    return out.view(C, H, W)
 
 
 def composite(eye: torch.Tensor, layer: torch.Tensor) -> torch.Tensor:

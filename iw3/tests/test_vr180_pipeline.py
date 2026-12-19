@@ -312,9 +312,9 @@ def test_vr180_m2svid_tiles() -> None:
 
 
 def test_vr180_matte_layer() -> None:
-    from iw3.vr180.layers import MatteLayerSettings, composite, forward_warp, matte_layer
+    from iw3.vr180.layers import MatteLayerSettings, composite, matte_layer
 
-    H, W = 128, 256
+    H, W, h, w = 128, 256, 32, 64
     # Subject on the left with a soft edge over x 120-136; shift 8 px on the subject (x < 136), 1 px behind it
     x = torch.arange(W, dtype=torch.float32)
     matte = ((136 - x) / 16).clamp(0, 1).expand(H, W)
@@ -324,7 +324,7 @@ def test_vr180_matte_layer() -> None:
     delta = torch.where(torch.arange(64) < 34, 8.0, 1.0).expand(32, 64)
     # The defaults are for full-size frames; this one is 256 px wide
     layer, delta_fg, base = matte_layer(color, delta, matte, MatteLayerSettings(depth_radius=64))
-    assert layer.shape == (4, H, W) and delta_fg.shape == (H, W) and base.shape == (3, H, W)
+    assert layer.shape == (4, H, W) and delta_fg.shape == (h, w) and base.shape == (3, H, W)
     # The base frame shows (nearly) background where the layer is, and the frame elsewhere
     assert float((base[:, :, 128] - background[:, 0]).abs().max()) < 0.2
     assert torch.equal(base[:, :, 40], color[:, :, 40]) and torch.equal(base[:, :, 200], color[:, :, 200])
@@ -334,14 +334,12 @@ def test_vr180_matte_layer() -> None:
     # Its color is close to the subject's (the narrowed matte mixes in a little background), its shift the subject's
     fg = layer[:3, :, 128] / layer[3, :, 128]
     assert float((fg - torch.tensor([0.9, 0.1, 0.1]).view(3, 1)).abs().max()) < 0.2
-    assert abs(float(delta_fg[:, 128].mean()) - 8.0) < 0.5
-    # Forward warp: content moves by -sign * delta
+    assert abs(float(delta_fg[:, 32].mean()) - 8.0) < 0.5
+    # Compositing: premultiplied color over the eye
     dot = torch.zeros((4, 1, 32))
     dot[:, 0, 10] = 1.0
-    moved = forward_warp(dot, torch.full((1, 32), 3.0), 1.0)
-    assert float(moved[3, 0, 7]) == 1.0
-    out = composite(torch.zeros((3, 1, 32)), moved)
-    assert float(out[0, 0, 7]) == 1.0 and float(out[0, 0, 10]) == 0.0
+    out = composite(torch.full((3, 1, 32), 0.5), dot)
+    assert float(out[0, 0, 10]) == 1.0 and float(out[0, 0, 5]) == 0.5
 
 
 def test_vr180_depth_stabilizer() -> None:
