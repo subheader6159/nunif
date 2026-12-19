@@ -215,15 +215,20 @@ class FrameRenderer:
 
         fields_left = self.warper.fields(depth, divergence, -1.0)
         fields_right = self.warper.fields(depth, divergence, 1.0)
-        left, sg = render_eye(color, fields_left, geom)
-        right, _ = render_eye(color, fields_right, geom)
-        pair = EyePair(left=left, right=right, sg=sg)
+        layer = None
+        base = color
         if self.matting is not None:
             if new_shot or self.matting.processor is None:
                 matte = self.matting.start(color, subject_mask(p, mapping.subject))
             else:
                 matte = self.matting.step(color)
-            fg, delta_fg = matte_layer(color.clamp(0, 1), delta, matte, MatteLayerSettings())
+            layer = matte_layer(color.clamp(0, 1), delta, matte, MatteLayerSettings())
+            base = layer[2]
+        left, sg = render_eye(base, fields_left, geom)
+        right, _ = render_eye(base, fields_right, geom)
+        pair = EyePair(left=left, right=right, sg=sg)
+        if layer is not None:
+            fg, delta_fg, _ = layer
             no_shift = shift_fields(torch.zeros_like(delta), 1.0, W)
             pair.left_fg, _ = render_eye(forward_warp(fg, delta_fg, -1.0), no_shift, geom)
             pair.right_fg, _ = render_eye(forward_warp(fg, delta_fg, 1.0), no_shift, geom)

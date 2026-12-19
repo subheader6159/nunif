@@ -3,8 +3,9 @@
 A depth map has one depth per pixel, but at a soft edge a pixel is a blend of the subject and the background. Warped
 with one depth, such pixels are either smeared across the disocclusion or, when it is inpainted, cut off. Here the
 subject's alpha matte (see matting.py) splits the pixels along the subject's outline into a foreground color with an
-alpha and a background color. The base render is covered with the foreground layer, which moves with the subject's
-depth. Away from the outline the base render is used as it is.
+alpha and a background color. The base render, made from the frame with the foreground part replaced by the
+background, is covered with the foreground layer, which moves with the subject's depth. Away from the outline the
+frame is used as it is.
 """
 
 from dataclasses import dataclass
@@ -63,12 +64,14 @@ def _erode(x: torch.Tensor, r: int) -> torch.Tensor:
 
 def matte_layer(
     color: torch.Tensor, delta: torch.Tensor, matte: torch.Tensor, settings: MatteLayerSettings
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Foreground layer along the subject's outline.
 
     color: (3, H, W) source frame in [0, 1]; delta: (h, w) per-eye shift in source pixels (the depth map);
     matte: (H, W) subject alpha.
-    Returns the layer (4, H, W): premultiplied color and alpha, and its per-eye shift (H, W) in source pixels.
+    Returns the layer (4, H, W): premultiplied color and alpha; its per-eye shift (H, W) in source pixels; and the
+    frame for the base render (3, H, W), with the layer's part replaced by the estimated background, so that the
+    subject's soft edge is not drawn a second time at the background's depth.
     """
     H, W = color.shape[-2:]
     h, w = delta.shape
@@ -104,7 +107,8 @@ def matte_layer(
     coverage = coverage * (F.interpolate(reach, size=(H, W), mode="bilinear", align_corners=False) > 0.5).float()
 
     layer = torch.cat([fg_premul, a], dim=1) * coverage
-    return layer[0], d_fg[0, 0]
+    base = (c - layer[:, :3] + layer[:, 3:4] * bg).clamp(0, 1)
+    return layer[0], d_fg[0, 0], base[0]
 
 
 def forward_warp(layer: torch.Tensor, delta: torch.Tensor, sign: float) -> torch.Tensor:
