@@ -17,12 +17,16 @@ MAX_ROLL = 15.0
 MIN_SHARE = 0.04
 # Normals within this many degrees count as one surface orientation
 WINDOW = 4.0
-BINS = 180
+# Tilts steeper than this are taken for a wall ahead when that explains the surfaces about as well
+MAX_FLOOR_PITCH = 80.0
+# Bins of one degree over -180..180: a floor stands for the camera's tilt, a wall facing the camera for 90 more, a
+# ceiling for 180 more
+BINS = 360
 
 
 def tilt_histogram(invd: torch.Tensor, focal: float) -> torch.Tensor:
     """invd: (h, w) inverse depth (any scale), focal: focal length / width. Returns the fraction of pixels whose
-    surface is horizontal if the camera looks down by each angle (BINS bins over -90..90 degrees), on the CPU."""
+    surface is horizontal if the camera looks down by each angle (BINS bins over -180..180 degrees), on the CPU."""
     scale = max(invd.shape) / NORMAL_SIZE
     if scale > 1:
         invd = F.adaptive_avg_pool2d(
@@ -48,9 +52,8 @@ def tilt_histogram(invd: torch.Tensor, focal: float) -> torch.Tensor:
     # Sideways lean of the normal, and the tilt at which it points straight up
     roll = torch.rad2deg(torch.asin(nx.clamp(-1, 1)))
     pitch = torch.rad2deg(torch.atan2(-nz, -ny))
-    # Up in the picture; a little past straight down for the noise of a surface seen from straight above
-    up = (pitch > -90.0) & (pitch < 95.0) & (roll.abs() < MAX_ROLL)
-    hist = torch.histc(pitch[up].clamp(max=89.9), bins=BINS, min=-90.0, max=90.0) / max(ny.numel(), 1)
+    level = roll.abs() < MAX_ROLL
+    hist = torch.histc(pitch[level], bins=BINS, min=-180.0, max=180.0) / max(ny.numel(), 1)
     return hist.cpu()
 
 
@@ -62,25 +65,38 @@ def pitch_from_histogram(hist: torch.Tensor) -> float | None:
     camera (the camera looks down by q - 90). The tilt is the one that most of the surfaces agree with; where the two
     readings are equally good, the surfaces are taken for horizontal ones."""
     hist = hist.float()
-    width = 180.0 / BINS
-    centers = torch.arange(BINS) * width - 90.0 + width / 2
+    width = 360.0 / BINS
+    centers = torch.arange(BINS) * width - 180.0 + width / 2
     reach = round(WINDOW / width)
-    mass = F.avg_pool1d(hist[None, None], 2 * reach + 1, stride=1, padding=reach, count_include_pad=False)[0, 0]
-    mass = mass * (2 * reach + 1)
-    shift = round(90.0 / width)
-    walls = torch.cat([mass[shift:], torch.zeros(shift)])
-    score = mass + walls
+    padded = torch.cat([hist[-reach:], hist, hist[:reach]])
+    full = F.avg_pool1d(padded[None, None], 2 * reach + 1, stride=1)[0, 0] * (2 * reach + 1)
+    quarter = round(90.0 / width)
+    # Tilts from -90 to 90 and the readings of floors, walls and ceilings for each
+    tilt = torch.arange(quarter, 3 * quarter)
+    floor = full[tilt]
+    walls = full[(tilt + quarter) % BINS]
+    ceiling = full[(tilt + 2 * quarter) % BINS]
+    score = floor + walls + ceiling
     best = float(score.max())
     if best < MIN_SHARE:
         return None
-    # Of the tilts that explain about as much, the one with the most horizontal surface
+    # Of the tilts that explain about as much, the one with the most floor; but a camera looking straight down at a
+    # floor is less likely than one looking ahead at a wall
     near_best = score >= best * 0.95
-    i = int(torch.where(near_best, mass, torch.full_like(mass, -1.0)).argmax())
-    lo, hi = max(i - reach, 0), min(i + reach + 1, BINS)
-    weight = hist[lo:hi]
+    steep = centers[tilt] > MAX_FLOOR_PITCH
+    if bool((near_best & ~steep).any()):
+        near_best = near_best & ~steep
+    k = int(torch.where(near_best, floor + 1e-3 * walls, torch.full_like(floor, -1.0)).argmax())
+    # Refined on the readings of the kind that explains most
+    offset = int(torch.stack([floor[k], walls[k], ceiling[k]]).argmax()) * quarter
+    i = int(tilt[k]) + offset
+    bins = torch.arange(i - reach, i + reach + 1) % BINS
+    weight = hist[bins]
+    ang = centers[int(tilt[k])] + (torch.arange(-reach, reach + 1).float() * width)
     if float(weight.sum()) <= 0:
-        return float(centers[i])
-    return float((weight * centers[lo:hi]).sum() / weight.sum())
+        return float(centers[int(tilt[k])])
+    # The readings near that bin, in terms of the tilt
+    return float((weight * ang).sum() / weight.sum())
 
 
 def camera_pitch(invd: torch.Tensor, focal: float) -> float | None:
