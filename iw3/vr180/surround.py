@@ -32,6 +32,8 @@ from .depth import DepthEstimator
 from .stereo import ShotMapping
 
 HALF_PI = math.pi / 2
+# See paste_plate
+TONE_REACH = 15.0
 
 
 @dataclass(frozen=True)
@@ -715,11 +717,30 @@ class ShotInput:
 
 
 def paste_plate(pano: torch.Tensor, plate: torch.Tensor, display_fov: float, pitch: float = 0.0) -> torch.Tensor:
-    """Blend the plate (3, h, w) into a 180x180 panorama (3, S, S) at `display_fov`, feathered inside its border."""
+    """Blend the plate (3, h, w) into a 180x180 panorama (3, S, S) at `display_fov`, feathered inside its border.
+
+    The outpainting model does not keep the colors of the frame exactly, so what it drew around the frame can be
+    lighter or tinted against the video at the border. The panorama around the frame takes on the video's colors
+    there, fading back to its own within about TONE_REACH degrees."""
     S = pano.shape[-1]
     focal = (plate.shape[-1] / 2) / math.tan(math.radians(display_fov) / 2)
     back, valid = view_to_panorama(plate.float(), rotation(0.0, pitch, pano.device), focal, S)
-    return torch.lerp(pano, back, inner_feather((valid > 0.5).float(), max(S // 256, 2)))
+    known = (valid > 0.5).float()
+    # Color ratio of the video to the panorama on cells of the frame, continued outward
+    cell = max(S // 128, 1)
+    wk = F.avg_pool2d(known[None], cell, ceil_mode=True)[0]
+    ok = wk > 0.9
+    vb = F.avg_pool2d((back * known)[None], cell, ceil_mode=True)[0]
+    pb = F.avg_pool2d((pano.float() * known)[None], cell, ceil_mode=True)[0]
+    ratio = torch.where(ok, (vb + 0.01 * wk) / (pb + 0.01 * wk).clamp(min=1e-6), 1.0).clamp(0.5, 2.0)
+    ratio = push_pull_fill(ratio, (~ok).float())
+    # 1 at the frame, fading to 0 within TONE_REACH degrees outside it
+    reach = max(round(TONE_REACH / 180 * ratio.shape[-1]), 1)
+    near = (2 * box_blur(ok.float(), reach)).clamp(0, 1)
+    ratio = 1 + (ratio - 1) * near
+    ratio = F.interpolate(ratio[None], size=(S, S), mode="bilinear", align_corners=False)[0]
+    pano = (pano.float() * ratio).clamp(0, 1)
+    return torch.lerp(pano, back, inner_feather(known, max(S // 256, 2)))
 
 
 def build_surrounds(
