@@ -235,6 +235,25 @@ def inner_feather(known: torch.Tensor, radius: int) -> torch.Tensor:
     return box_blur(erode(known, radius), radius // 2).clamp(0, 1)
 
 
+def extend_view(view: torch.Tensor, margin: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """A pinhole view (C, h, w) continued smoothly by `margin` pixels on every side, and its weight (1, h', w'): 1 on
+    the view and the inner half of the continuation, falling to 0 at its outer edge."""
+    if margin <= 0:
+        return view, torch.ones_like(view[:1])
+    C, h, w = view.shape
+    out = F.pad(view[None].float(), (margin, margin, margin, margin))[0]
+    hole = torch.ones_like(out[:1])
+    hole[:, margin : margin + h, margin : margin + w] = 0
+    out = push_pull_fill(out, hole)
+    ys = torch.arange(h + 2 * margin, device=view.device, dtype=torch.float32)
+    xs = torch.arange(w + 2 * margin, device=view.device, dtype=torch.float32)
+    dy = (margin - ys).clamp(min=0) + (ys - (margin + h - 1)).clamp(min=0)
+    dx = (margin - xs).clamp(min=0) + (xs - (margin + w - 1)).clamp(min=0)
+    dist = torch.maximum(dy[:, None], dx[None, :])
+    # Solid for the first half of the margin
+    return out, smoothstep(2 * (1 - dist / margin))[None]
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # plate and drift tracking
 
@@ -529,14 +548,17 @@ def panorama_inverse_distance(
     estimator: DepthEstimator,
     settings: SurroundSettings,
     pitch: float = 0.0,
+    margin: float = 0.0,
 ) -> torch.Tensor:
-    """Inverse ray distance (1/m) of the panorama (1, S, S), in the scale of the plate's metric depth."""
+    """Inverse ray distance (1/m) of the panorama (1, S, S), in the scale of the plate's metric depth.
+    margin: the plate's depth is continued this far (fraction of its width) beyond its border (see paste_plate)."""
     S = pano.shape[-1]
     device = pano.device
     display_focal_norm = 0.5 / math.tan(math.radians(display_fov) / 2)
     p_plate = view_inverse_distance(estimator, plate, plate_focal_norm)
     h, w = p_plate.shape
-    p, have = view_to_panorama(p_plate[None], rotation(0.0, pitch, device), display_focal_norm * w, S)
+    p_view, _ = extend_view(p_plate[None], round(margin * w))
+    p, have = view_to_panorama(p_view, rotation(0.0, pitch, device), display_focal_norm * w, S)
     have = (have > 0.5).float()
     n = settings.view_size
     focal = (n / 2) / math.tan(math.radians(settings.view_fov) / 2)
@@ -714,12 +736,38 @@ class ShotInput:
     mapping: ShotMapping
 
 
-def paste_plate(pano: torch.Tensor, plate: torch.Tensor, display_fov: float, pitch: float = 0.0) -> torch.Tensor:
-    """Blend the plate (3, h, w) into a 180x180 panorama (3, S, S) at `display_fov`, feathered inside its border."""
+def paste_plate(
+    pano: torch.Tensor, plate: torch.Tensor, display_fov: float, pitch: float = 0.0, margin: float = 0.0
+) -> torch.Tensor:
+    """Blend the plate (3, h, w) into a 180x180 panorama (3, S, S) at `display_fov`, feathered inside its border.
+
+    margin: the plate is continued this far (fraction of its width) beyond its border, fading out. The eyes see near
+    content at the border shifted sideways (the surround is rendered in stereo): there, the continuation shows instead
+    of what the panorama has beyond the border, which the outpainting model drew a little differently."""
     S = pano.shape[-1]
     focal = (plate.shape[-1] / 2) / math.tan(math.radians(display_fov) / 2)
-    back, valid = view_to_panorama(plate.float(), rotation(0.0, pitch, pano.device), focal, S)
-    return torch.lerp(pano, back, inner_feather((valid > 0.5).float(), max(S // 256, 2)))
+    m = round(margin * plate.shape[-1])
+    if m <= 0:
+        back, valid = view_to_panorama(plate.float(), rotation(0.0, pitch, pano.device), focal, S)
+        return torch.lerp(pano, back, inner_feather((valid > 0.5).float(), max(S // 256, 2)))
+    view, weight = extend_view(plate.float(), m)
+    back, valid = view_to_panorama(torch.cat([view, weight]), rotation(0.0, pitch, pano.device), focal, S)
+    return torch.lerp(pano, back[:3], back[3:].clamp(0, 1) * valid)
+
+
+def border_parallax(
+    plate: torch.Tensor, shot: ShotInput, estimator: DepthEstimator, ipd: float, display_fov: float
+) -> float:
+    """How far (fraction of the plate's width) an eye sees the content at the plate's border shifted sideways, with a
+    little to spare."""
+    p = view_inverse_distance(estimator, plate, shot.source_focal)
+    q = shot.mapping(p)
+    ring = torch.ones_like(q, dtype=torch.bool)
+    b = max(min(q.shape) // 16, 1)
+    ring[b:-b, b:-b] = False
+    angle = float(torch.quantile(q[ring].float(), 0.95)) * ipd * 0.5  # radians
+    focal = 0.5 / math.tan(math.radians(display_fov) / 2)  # display focal length / width
+    return min(2 * (angle * focal + 0.01), 0.3)
 
 
 def build_surrounds(
@@ -747,11 +795,13 @@ def build_surrounds(
 
     panoramas: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
     todo = []
+    margins: dict[int, float] = {}
     for shot, plate in plates.items():
         if external is not None:
             pano = panorama_front(external.to(device), settings.panorama_size, lift).clamp(0, 1)
             if settings.paste_plate:
-                pano = paste_plate(pano, plate, display_fov, pitch)
+                margins[shot] = border_parallax(plate, shots[shot], estimator, ipd, display_fov)
+                pano = paste_plate(pano, plate, display_fov, pitch, margins[shot])
             panoramas[shot] = (pano, torch.ones_like(pano[:1]))
             continue
         key = cache_key(
@@ -808,7 +858,7 @@ def build_surrounds(
     for shot, (pano, known) in panoramas.items():
         s = shots[shot]
         p = panorama_inverse_distance(
-            pano, known, plates[shot], s.source_focal, display_fov, estimator, settings, pitch
+            pano, known, plates[shot], s.source_focal, display_fov, estimator, settings, pitch, margins.get(shot, 0.0)
         )
         q = s.mapping(p)
         alpha = inner_feather(known, max(settings.panorama_size // 256, 1))

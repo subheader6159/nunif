@@ -699,3 +699,16 @@ def test_vr180_auto_pitch() -> None:
         assert estimate is not None and abs(estimate - pitch) < 3.0, (pitch, estimate)
     # Nothing horizontal in view
     assert pitch_from_histogram(torch.zeros(BINS)) is None
+
+
+def test_vr180_extend_view() -> None:
+    from iw3.vr180.surround import extend_view
+
+    view = torch.rand((3, 20, 30))
+    out, weight = extend_view(view, 8)
+    assert tuple(out.shape) == (3, 36, 46) and tuple(weight.shape) == (1, 36, 46)
+    assert torch.allclose(out[:, 8:28, 8:38], view)
+    # Solid on the view and the inner half of the continuation, gone at its outer edge
+    assert float(weight[:, 8:28, 8:38].min()) == 1.0 and float(weight[0, 18, 4]) == 1.0
+    assert float(weight[0, 18, 0]) < 0.01
+    assert float(out[:, :, :8].min()) >= 0 and float(out[:, :, :8].max()) <= 1
