@@ -46,6 +46,7 @@ from .render import (
     RenderGeometry,
     compose_sbs,
     compose_sbs_over,
+    eye_alpha,
     hole_mask,
     mlbw_divergence,
     render_eye,
@@ -267,7 +268,13 @@ class FrameRenderer:
         fields_right = self.warper.fields(depth, divergence, 1.0)
         left, sg = render_eye(color, fields_left, geom)
         right, _ = render_eye(color, fields_right, geom)
-        pair = EyePair(left=left, right=right, sg=sg)
+        pair = EyePair(
+            left=left,
+            right=right,
+            sg=sg,
+            left_alpha=eye_alpha(fields_left, geom),
+            right_alpha=eye_alpha(fields_right, geom),
+        )
         if self.matting is not None:
             if new_shot or self.matting.processor is None:
                 matte = self.matting.start(color, subject_mask(p, mapping.subject))
@@ -403,9 +410,9 @@ def surround_settings(settings: SurroundSettings, output_path: str) -> SurroundS
 
 def compose_frame(pair: EyePair, eye_size: int, surrounds: dict[int, Surround] | None) -> torch.Tensor:
     if surrounds is None or pair.shot not in surrounds:
-        return compose_sbs(pair.left, pair.right, pair.sg, eye_size)
+        return compose_sbs(pair.left, pair.right, pair.sg, eye_size, pair.left_alpha, pair.right_alpha)
     under_left, under_right = surrounds[pair.shot].eyes(pair.surround_shift, pair.surround_gain)
-    return compose_sbs_over(pair.left, pair.right, pair.sg, under_left, under_right)
+    return compose_sbs_over(pair.left, pair.right, pair.sg, under_left, under_right, pair.left_alpha, pair.right_alpha)
 
 
 def shot_pitch(stats: list[FrameStats], options: RenderOptions) -> float:

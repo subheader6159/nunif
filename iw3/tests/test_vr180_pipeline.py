@@ -699,3 +699,18 @@ def test_vr180_auto_pitch() -> None:
         assert estimate is not None and abs(estimate - pitch) < 3.0, (pitch, estimate)
     # Nothing horizontal in view
     assert pitch_from_histogram(torch.zeros(BINS)) is None
+
+
+def test_vr180_eye_alpha() -> None:
+    from iw3.vr180.render import RenderGeometry, eye_alpha, get_sample_grid
+
+    # Each eye samples the picture shifted sideways: the window is transparent where that is beyond its edge
+    geom = RenderGeometry(src_h=256, src_w=256, fov_deg=90.0, eye_size=256, supersample=1, edge_feather=0.01)
+    sg = get_sample_grid(geom, torch.device("cpu"))
+    off = torch.full((1, 1, 32, 32), 20 * 2 / 255)
+    alpha = eye_alpha(torch.cat([off, torch.ones_like(off)], dim=1), geom)
+    row = sg.alpha.shape[1] // 2
+    left, right = slice(0, sg.alpha.shape[2] // 2), slice(sg.alpha.shape[2] // 2, None)
+    # Sampling 20 px to the right: the right side is cut, the left one is not
+    assert float(alpha[0, row, right].sum()) < float(sg.alpha[0, row, right].sum()) - 4
+    assert torch.allclose(alpha[0, row, left], sg.alpha[0, row, left], atol=1e-4)

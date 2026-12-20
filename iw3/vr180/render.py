@@ -300,9 +300,33 @@ class EyePair:
     left_fg: torch.Tensor | None = None
     right_fg: torch.Tensor | None = None
     shot: int = 0
+    # Window alpha (1, h, w) of each eye (see eye_alpha). None: SampleGrid.alpha
+    left_alpha: torch.Tensor | None = None
+    right_alpha: torch.Tensor | None = None
     # Surround drift compensation (equirect pixels) and exposure gain for this frame
     surround_shift: tuple[float, float] = (0.0, 0.0)
     surround_gain: torch.Tensor | None = None
+
+
+def eye_alpha(fields: torch.Tensor, geom: RenderGeometry) -> torch.Tensor:
+    """Window alpha (1, h, w) of one eye: like SampleGrid.alpha, but at the positions the eye samples the source at.
+
+    Near the side of the picture an eye samples beyond its edge (the warp shifts the picture sideways), where there is
+    only the edge pixel repeated: a streak along the border. There the window is transparent."""
+    sg = get_sample_grid(geom, fields.device)
+    H, W = geom.src_h, geom.src_w
+    num_layers = fields.shape[1] // 2
+    f = F.grid_sample(fields, sg.grid, mode="bilinear", padding_mode="border", align_corners=True)
+    feather = max(geom.edge_feather * W, 1e-3)
+    gx, gy = sg.grid[..., 0], sg.grid[..., 1]
+    v = (gy + 1) / 2 * max(H - 1, 1) + 0.5
+    vertical = _smoothstep(torch.minimum(v, H - v) / feather)
+    alpha = torch.zeros_like(gx)
+    for i in range(num_layers):
+        u = (gx + f[:, i] + 1) / 2 * max(W - 1, 1) + 0.5
+        alpha = alpha + _smoothstep(torch.minimum(u, W - u) / feather) * f[:, num_layers + i]
+    alpha = (alpha * vertical).clamp(0, 1)[None]
+    return torch.minimum(F.avg_pool2d(alpha, geom.supersample)[0], sg.alpha)
 
 
 def compose_sbs_over(
@@ -311,12 +335,14 @@ def compose_sbs_over(
     sg: SampleGrid,
     under_left: torch.Tensor,
     under_right: torch.Tensor,
+    left_alpha: torch.Tensor | None = None,
+    right_alpha: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Blend both eyes' window crops over full 180x180 eye images (3, E, E). Returns the side-by-side frame."""
     E = under_left.shape[-1]
     out = torch.cat([under_left, under_right], dim=-1).float()
-    a = sg.alpha
-    for crop, x0 in ((left, sg.x0), (right, E + sg.x0)):
+    for crop, x0, a in ((left, sg.x0, left_alpha), (right, E + sg.x0, right_alpha)):
+        a = sg.alpha if a is None else a.to(out.device).float()
         x1 = x0 + (sg.x1 - sg.x0)
         out[:, sg.y0 : sg.y1, x0:x1] = torch.lerp(out[:, sg.y0 : sg.y1, x0:x1], crop.float(), a)
     return out
@@ -327,10 +353,14 @@ def compose_sbs(
     right: torch.Tensor,
     sg: SampleGrid,
     eye_size: int,
+    left_alpha: torch.Tensor | None = None,
+    right_alpha: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Place both eyes' window crops into a full side-by-side 180x180 frame."""
     C = left.shape[0]
     out = torch.zeros((C, eye_size, eye_size * 2), device=left.device, dtype=torch.float32)
-    out[:, sg.y0 : sg.y1, sg.x0 : sg.x1] = left.float() * sg.alpha
-    out[:, sg.y0 : sg.y1, eye_size + sg.x0 : eye_size + sg.x1] = right.float() * sg.alpha
+    la = sg.alpha if left_alpha is None else left_alpha.to(out.device).float()
+    ra = sg.alpha if right_alpha is None else right_alpha.to(out.device).float()
+    out[:, sg.y0 : sg.y1, sg.x0 : sg.x1] = left.float() * la
+    out[:, sg.y0 : sg.y1, eye_size + sg.x0 : eye_size + sg.x1] = right.float() * ra
     return out

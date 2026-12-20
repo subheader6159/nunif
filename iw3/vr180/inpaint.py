@@ -250,6 +250,8 @@ class EyeInpainter:
             center=frame.center.half().to(store) if frame.center is not None else None,
             left_fg=frame.left_fg.half().to(store) if frame.left_fg is not None else None,
             right_fg=frame.right_fg.half().to(store) if frame.right_fg is not None else None,
+            left_alpha=frame.left_alpha.half().to(store) if frame.left_alpha is not None else None,
+            right_alpha=frame.right_alpha.half().to(store) if frame.right_alpha is not None else None,
         )
         if not self.queue:
             self.queue = [frame] * self.context
