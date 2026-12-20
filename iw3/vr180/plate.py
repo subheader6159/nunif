@@ -40,6 +40,9 @@ ERROR_REACH = 4
 ERROR_SKIP = 2
 # A layer counts as used in the last frame this many depth-map pixels around where it was (the foreground moves)
 USED_REACH = 4
+# The frame's shading beside a hole is carried this many depth-map pixels into the plate, within this factor
+SHADE_FADE = 8
+SHADE_LIMIT = 2.0
 # Depth-map pixels beside a hole on its background side that the plate also replaces: the streaks the warp leaves there
 PLATE_MARGIN = 6
 
@@ -515,6 +518,45 @@ def side_error(
     return torch.where(known, error, torch.full_like(error, float("inf")))
 
 
+def side_shading(
+    frame: torch.Tensor,
+    plate: torch.Tensor,
+    hole: torch.Tensor,
+    sign: float,
+    reach: int,
+    skip: int,
+    fade: int,
+    margin: int = 0,
+) -> torch.Tensor:
+    """Factor (3, h, w) that carries the frame's shading beside a hole (a shadow the plate does not have) into the
+    plate: frame / plate on the hole's background side (like side_error), over the `margin` pixels beside the hole
+    that the plate also covers and fading to 1 within `fade` pixels into the hole. 1 elsewhere."""
+    if sign > 0:
+        flipped = side_shading(frame.flip(-1), plate.flip(-1), hole.flip(-1), -sign, reach, skip, fade, margin)
+        return flipped.flip(-1)
+    h, w = hole.shape
+    idx = torch.arange(w, device=hole.device).expand(h, w)
+    # The first hole pixel at or right of each pixel: a pixel beside a hole takes that hole's edge
+    big = torch.full_like(idx, w)
+    start = torch.where(hole, idx, big).flip(-1).cummin(dim=1).values.flip(-1)
+    edge = torch.where(hole, torch.full_like(idx, -1), idx).cummax(dim=1).values
+    beside = ~hole & (start < w) & (start - idx <= margin)
+    edge = torch.where(beside, start - 1, edge)
+    ok = (~hole).float()[None]
+    pad = (reach - 1, 0, 0, 0)
+    num = F.avg_pool2d(F.pad(frame.float() * ok, pad)[None], (1, reach), stride=1)[0]
+    den = F.avg_pool2d(F.pad(plate.float() * ok, pad)[None], (1, reach), stride=1)[0]
+    at = (edge - skip).clamp(0, w - 1)[None].expand(3, h, w)
+    ratio = ((num.gather(2, at) + 0.01) / (den.gather(2, at) + 0.01)).clamp(1 / SHADE_LIMIT, SHADE_LIMIT)
+    reach_in = (1 - (idx - edge).float() / max(fade, 1)).clamp(0, 1)
+    weight = ((hole | beside) & (edge - skip >= 0)).float() * torch.where(beside, torch.ones_like(reach_in), reach_in)
+    # Even out row to row
+    rows = 2
+    wsum = F.avg_pool2d(weight[None, None], (2 * rows + 1, 1), stride=1, padding=(rows, 0))[0]
+    rsum = F.avg_pool2d(((ratio - 1) * weight)[None], (2 * rows + 1, 1), stride=1, padding=(rows, 0))[0]
+    return 1 + rsum / wsum.clamp(min=1e-6) * weight
+
+
 def lighting_gain(
     frame: torch.Tensor, plate: torch.Tensor, weight: torch.Tensor, limit: float, scale: int = 4
 ) -> torch.Tensor:
@@ -724,7 +766,12 @@ class PlateFill:
                 continue
             use = weight > 0.5
             remaining = remaining & ~use
-            gain_eye = _to_window(gain, geom)
+            # The frame's own shading at the hole's edge (the subject's moving shadow) continues into the plate, so
+            # that the plate meets the frame there whichever way the edge moves
+            shade = side_shading(
+                shown_color, layer.color * gain, hole_b, sign, ERROR_REACH, ERROR_SKIP, SHADE_FADE, PLATE_MARGIN
+            )
+            gain_eye = _to_window(gain * shade, geom)
             layer_eye = (layer.eye * gain_eye).clamp(0, 1)
             filled = torch.maximum(filled, _eye_mask(use, geom, sign, holes))
             # The layer shows in the hole and on its background side, and stops at the hole's foreground side: the

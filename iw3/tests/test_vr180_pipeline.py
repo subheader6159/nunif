@@ -739,3 +739,18 @@ def test_vr180_strip_decision() -> None:
     fits2[:, 3:5] = False
     fading = strip_decision(hole, hole, fits2, w, settings)
     assert abs(float(fading[2:14, 3:5].mean()) - (1 - settings.strip_fade)) < 1e-5
+
+
+def test_vr180_side_shading() -> None:
+    from iw3.vr180.plate import side_shading
+
+    # The frame is in a shadow (0.5) the plate (0.8) does not have: the plate takes it on beside the hole and at the
+    # hole's edge, less and less into the hole, on the side the hole's background is on
+    frame, plate = torch.full((3, 6, 30), 0.5), torch.full((3, 6, 30), 0.8)
+    hole = torch.zeros((6, 30), dtype=torch.bool)
+    hole[:, 12:24] = True
+    left = side_shading(frame, plate, hole, -1.0, 4, 2, 8, 6)[0, 3]
+    assert abs(float(left[8]) - 0.51 / 0.81) < 1e-4 and float(left[12]) < float(left[16]) < 1.0
+    assert float(left[2]) == 1.0 and float(left[26]) == 1.0
+    right = side_shading(frame, plate, hole, 1.0, 4, 2, 8, 6)[0, 3]
+    assert abs(float(right[26]) - 0.51 / 0.81) < 1e-4 and float(right[12]) == 1.0
