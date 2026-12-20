@@ -38,8 +38,6 @@ LAMA_MULTIPLE = 8
 # The plate is compared with the frame over this many depth-map pixels beyond a hole, the nearest ones left out
 ERROR_REACH = 4
 ERROR_SKIP = 2
-# Rows (depth-map pixels) over which the choice between a layer and inpainting is evened out (see _settle)
-SETTLE_ROWS = 3
 # A layer counts as used in the last frame this many depth-map pixels around where it was (the foreground moves)
 USED_REACH = 4
 # Depth-map pixels beside a hole on its background side that the plate also replaces: the streaks the warp leaves there
@@ -78,10 +76,17 @@ class PlateSettings:
     # A layer may fill a hole where it fits the frame at the hole's background side at least this well (0-1, see
     # side_error). Worse: the plate does not have what is next to the hole
     max_error: float = 0.05
-    # ... by this fraction better to start using the layer in a place, and it is kept there until this much worse
-    hysteresis: float = 0.3
+    # A strip of hole takes a layer when this share of it fits, and keeps it until less than strip_keep does. The
+    # change fades over 1 / strip_fade frames
+    strip_start: float = 0.6
+    strip_keep: float = 0.3
+    strip_fade: float = 0.2
+    # ... but not where it misses by more than this times max_error
+    strip_wrong: float = 2.0
     # The plate takes on the lighting of the frame around a hole: its brightness changes by up to this factor
-    max_gain: float = 1.25
+    max_gain: float = 1.6
+    # Share of each frame's own brightness match in the one used (the rest is the last frame's)
+    gain_rate: float = 0.03
     # A picture of the scene without the people is used when, aligned to the video, it differs from the background the
     # video shows by at most this much (mean, 0-1)
     max_picture_error: float = 0.04
@@ -557,25 +562,6 @@ def _toward(mask: torch.Tensor, background: int, foreground: int, sign: float) -
     return x.reshape(mask.shape)
 
 
-def _settle(use: torch.Tensor, domain: torch.Tensor, rows: int = SETTLE_ROWS) -> torch.Tensor:
-    """use, domain: (h, w) bool, use within domain. Gaps in `use` of up to 2 * rows rows are closed, then what is
-    narrower than that is dropped. Where an edge of the picture crosses the side of a hole, the plate does not fit
-    the frame, but it does above and below. And the result is no patchwork of plate and inpainting."""
-    size, pad = (2 * rows + 1, 3), (rows, 1)
-    outside = (~domain).float()
-
-    def dilate(x: torch.Tensor) -> torch.Tensor:
-        return F.max_pool2d(x[None, None], size, stride=1, padding=pad)[0, 0]
-
-    def erode(x: torch.Tensor) -> torch.Tensor:
-        return -F.max_pool2d(-x[None, None], size, stride=1, padding=pad)[0, 0]
-
-    x = dilate(use.float()) * domain
-    x = erode(x + outside) * domain
-    x = dilate(erode(x + outside)) * domain
-    return x > 0.5
-
-
 @dataclass
 class LayerView:
     """A plate layer as one eye shows it."""
@@ -605,6 +591,61 @@ def layer_view(
     )
 
 
+def strip_labels(mask: torch.Tensor, max_iterations: int = 4096) -> torch.Tensor:
+    """Connected regions of mask (h, w) bool: a label (h, w) long per region, -1 outside."""
+    h, w = mask.shape
+    m = mask.float()[None, None]
+    labels = (torch.arange(1, h * w + 1, device=mask.device, dtype=torch.float32).view(1, 1, h, w)) * m
+    for i in range(max_iterations):
+        grown = F.max_pool2d(labels, 3, stride=1, padding=1) * m
+        if i % 16 == 15 and torch.equal(grown, labels):
+            break
+        labels = grown
+    out = labels[0, 0].long() - 1
+    return torch.where(mask, out, torch.full_like(out, -1))
+
+
+def strip_decision(
+    hole: torch.Tensor,
+    domain: torch.Tensor,
+    fits: torch.Tensor,
+    previous: torch.Tensor | None,
+    settings: PlateSettings,
+) -> torch.Tensor:
+    """Weight (h, w) 0-1 of a plate layer on each strip (connected region) of hole, on its domain.
+
+    A strip takes the layer where most of its domain fits; a strip that had it in the last frame (previous: the last
+    weight, carried along with the subject's motion) keeps it unless most of it stops fitting. A change of decision
+    fades in over a few frames. A strip that is new is decided at once."""
+    labels = strip_labels(hole)
+    n = int(labels.max()) + 1
+    if n <= 0:
+        return torch.zeros_like(hole, dtype=torch.float32)
+    inside = labels >= 0
+    idx = labels.clamp(min=0)
+
+    def per_strip(values: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros(n, device=hole.device)
+        return out.index_add_(0, idx[inside], values[inside].float())
+
+    count = per_strip(domain)
+    share = per_strip(fits) / count.clamp(min=1)
+    if previous is not None:
+        carried = _dilate(previous, USED_REACH)
+        known = per_strip((carried > 0).float() * domain)
+        before = per_strip(carried * domain) / known.clamp(min=1)
+        is_new = known < 0.5 * count
+    else:
+        before = torch.zeros(n, device=hole.device)
+        is_new = torch.ones(n, dtype=torch.bool, device=hole.device)
+    keep = before >= 0.5
+    threshold = torch.where(keep, settings.strip_keep, settings.strip_start)
+    target = (share >= threshold).float() * (count > 0)
+    step = settings.strip_fade
+    state = torch.where(is_new, target, before + (target - before).clamp(-step, step))
+    return torch.where(inside & domain, state[idx], torch.zeros_like(idx, dtype=torch.float32))
+
+
 class PlateFill:
     """Fills the disocclusions of one eye from the plate, frame after frame of a shot."""
 
@@ -612,11 +653,13 @@ class PlateFill:
         self.sign = sign
         self.holes = holes
         self.settings = settings
-        # Per layer, where (h, w) it was used in the last frame
+        # Per layer, its weight (h, w) and brightness match (3, h, w) in the last frame
         self.used: list[torch.Tensor] = []
+        self.gains: list[torch.Tensor] = []
 
     def reset(self) -> None:
         self.used = []
+        self.gains = []
 
     def __call__(
         self,
@@ -638,9 +681,10 @@ class PlateFill:
         sign, holes, settings = self.sign, self.holes, self.settings
         h, w = hole.shape
         hole_b = hole > 0.5
-        used, self.used = self.used, []
         if not bool(hole_b.any()):
             return eye, hole_eye
+        used, self.used = self.used, []
+        gains, self.gains = self.gains, []
         # Shift and color of the surface each eye-image pixel shows
         shown = apply_fields(delta[None], fields)[0]
         shown_color = apply_fields(F.adaptive_avg_pool2d(color.float()[None], (h, w))[0], fields)
@@ -656,30 +700,37 @@ class PlateFill:
             match = behind & (layer.shown >= side - tolerance)
             if not bool(match.any()):
                 self.used.append(torch.zeros_like(side))
+                self.gains.append(gains[i] if i < len(gains) else torch.empty(0, device=side.device))
                 continue
-            # ... and, in the lighting of the frame, fits the frame there. Where it did in the last frame, it may
-            # fit a little worse now: it is not to come and go from frame to frame
+            # ... and, in the lighting of the frame, fits the frame there
             tolerance = settings.match_tolerance * shown + settings.match_offset
             same = layer.valid & ~around & ((layer.shown - shown).abs() <= tolerance)
             gain = lighting_gain(shown_color, layer.color, same[None].float(), settings.max_gain)
-            limit = torch.full_like(side, settings.max_error * (1 - settings.hysteresis))
-            if i < len(used) and used[i].shape == limit.shape:
-                limit[_dilate(used[i], USED_REACH) > 0.5] = settings.max_error * (1 + settings.hysteresis)
-            fits = side_error(shown_color, layer.color * gain, hole_b, sign, ERROR_REACH, ERROR_SKIP) <= limit
-            # Rows where something thin is on the side of the hole (a strand of hair) go with the rows around them
-            use = _settle(match & fits, behind)
-            self.used.append(use.float())
-            if not bool(use.any()):
+            # The brightness match changes slowly: measured beside the hole every frame, it follows every move of the
+            # subject's shadow and of the hole's edge, and the plate would flicker with it
+            if i < len(gains) and gains[i].shape == gain.shape:
+                gain = torch.lerp(gains[i], gain, settings.gain_rate)
+            self.gains.append(gain)
+            error = side_error(shown_color, layer.color * gain, hole_b, sign, ERROR_REACH, ERROR_SKIP)
+            fits = error <= settings.max_error
+            # One decision per strip of hole, kept from frame to frame: a patchwork of the plate and the frame (whose
+            # background changes, e.g. under a moving shadow) would come and go with every frame
+            previous = used[i] if i < len(used) and used[i].shape == side.shape else None
+            # Where it clearly does not fit, never, whatever the rest of the strip does
+            wrong = error > settings.max_error * settings.strip_wrong
+            weight = strip_decision(hole_b, match & ~wrong, match & fits, previous, settings)
+            self.used.append(weight)
+            if not bool((weight > 0).any()):
                 continue
+            use = weight > 0.5
             remaining = remaining & ~use
             gain_eye = _to_window(gain, geom)
             layer_eye = (layer.eye * gain_eye).clamp(0, 1)
-            mask = _eye_mask(use, geom, sign, holes)
-            filled = torch.maximum(filled, mask)
+            filled = torch.maximum(filled, _eye_mask(use, geom, sign, holes))
             # The layer shows in the hole and on its background side, and stops at the hole's foreground side: the
             # foreground keeps its own outline. The rows of the depth map step sideways along a slanted outline:
             # smoothed down the rows, the steps become a slope
-            cover = _toward(use.float(), PLATE_MARGIN, 0, sign)
+            cover = _toward(weight, PLATE_MARGIN, 0, sign)
             cover = F.avg_pool2d(cover[None, None], (5, 1), stride=1, padding=(2, 0), count_include_pad=False)[0]
             cover = F.avg_pool2d(render_mask(cover[0], geom)[None], 3, stride=1, padding=1, count_include_pad=False)[0]
             eye = torch.lerp(eye, layer_eye, cover)

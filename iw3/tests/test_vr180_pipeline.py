@@ -714,3 +714,28 @@ def test_vr180_eye_alpha() -> None:
     # Sampling 20 px to the right: the right side is cut, the left one is not
     assert float(alpha[0, row, right].sum()) < float(sg.alpha[0, row, right].sum()) - 4
     assert torch.allclose(alpha[0, row, left], sg.alpha[0, row, left], atol=1e-4)
+
+
+def test_vr180_strip_decision() -> None:
+    from iw3.vr180.plate import PlateSettings, strip_decision, strip_labels
+
+    hole = torch.zeros((16, 16), dtype=torch.bool)
+    hole[2:14, 3:5] = True
+    hole[2:14, 10:12] = True
+    labels = strip_labels(hole)
+    assert len(set(labels[hole].tolist())) == 2
+    settings = PlateSettings()
+    fits = hole.clone()
+    fits[2:6, 3:5] = False  # a third of the first strip does not fit: the whole strip takes the plate
+    fits[2:14, 10:12] = False
+    fits[2:4, 10:12] = True  # most of the second does not: none of it does
+    w = strip_decision(hole, hole, fits, None, settings)
+    assert float(w[2:14, 3:5].min()) == 1.0 and float(w[2:14, 10:12].max()) == 0.0
+    # A strip that had the plate keeps it while a third still fits, and leaves it gradually
+    fits2 = hole.clone()
+    fits2[2:10, 3:5] = False
+    kept = strip_decision(hole, hole, fits2, w, settings)
+    assert float(kept[2:14, 3:5].min()) == 1.0
+    fits2[:, 3:5] = False
+    fading = strip_decision(hole, hole, fits2, w, settings)
+    assert abs(float(fading[2:14, 3:5].mean()) - (1 - settings.strip_fade)) < 1e-5
