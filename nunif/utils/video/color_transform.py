@@ -943,6 +943,9 @@ def setup_color_transform(
         is_nvidia_gpu(device)
         and config.video_codec in {"h264_nvenc", "hevc_nvenc"}
         and config.pix_fmt in {"nv12", "p010le"}
+        # NVENC rejects frames in memory from the cudaMallocAsync allocator (e.g. ComfyUI's default):
+        # avcodec_send_frame() fails. Frames are then passed through CPU memory
+        and torch.cuda.get_allocator_backend() != "cudaMallocAsync"
     ):
         device_id = 0
         if device is not None and isinstance(device.index, int):
